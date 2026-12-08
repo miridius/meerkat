@@ -38,7 +38,7 @@
     "phoenix_html": "file:../deps/phoenix_html",
     "phoenix_live_view": "file:../deps/phoenix_live_view",
     "phoenix_vite": "file:../deps/phoenix_vite",
-    "shiki": "^4.6.1"
+    "shiki": "^3.23.0"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.3.3",
