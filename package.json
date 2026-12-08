@@ -2,15 +2,15 @@
   "name": "meerkat-e2e",
   "private": true,
   "version": "1.0.0",
-  "packageManager": "pnpm@12.23.0",
+  "packageManager": "pnpm@12.26.0",
   "scripts": {
     "test": "bun scripts/mix-test.ts && (cd assets && bun test) && bun test tests/e2e/lib && bun test scripts bin/ && bun run test:e2e",
     "test:e2e": "MEERKAT_BIN=$PWD/bin/meerkat-beam playwright test",
     "prepare": "lefthook install"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.9",
-    "@playwright/test": "1.65.1",
-    "lefthook": "^2.2.4"
+    "@biomejs/biome": "2.6.10",
+    "@playwright/test": "1.65.2",
+    "lefthook": "^2.3.1"
   }
 }

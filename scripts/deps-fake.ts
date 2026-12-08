@@ -28,7 +28,7 @@ export class Fake {
 	readonly calls: Call[] = [];
 	readonly removed: string[] = [];
 	readonly env: Record<string, string | undefined> = {};
-	tools = new Set(["mix", "elixir", "pnpm", "curl"]);
+	tools = new Set(["mix", "elixir", "pnpm", "curl", "git"]);
 	scratch: string | null = "/scratch";
 	private replies: [string | RegExp, Reply][] = [];
 

@@ -13,6 +13,23 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # The pre-push hook's gate, for a branch pushed from a machine without it:
+  # every dependency and toolchain pin is the newest release it must be.
+  current:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/toolchain
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - run: bun scripts/outdated.ts
+
   test:
     # The e2e layout specs measure pixel widths in the macOS system fonts.
     runs-on: macos-latest

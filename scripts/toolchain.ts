@@ -18,16 +18,15 @@
 //                                    (scripts/bump-deps.ts)
 //
 // Both fail closed: a release list or advisory feed that cannot be read
-// exits 2. GitHub sometimes answers a release list with a page that holds
-// none of its releases, so a page listing no stable release whose tag
-// matches is read again, and is unreadable once GITHUB_READS reads in all
-// have listed none. HTTP goes through curl, and a request is tried again
-// after a timeout, a 408, 429, 500, 502, 503 or 504 answer, or an HTTP/2
-// stream error. GitHub requests carry GITHUB_TOKEN, or else gh's token,
-// when there is one.
+// exits 2. A release on GitHub is one of its repository's tags, read with
+// git and dated by when it was tagged, and its advisories are those OSV
+// (osv.dev) holds, so nothing here asks GitHub's API, which answers only
+// for some repositories where the network limits it. HTTP goes through
+// curl, and a request is tried again after a timeout, a 408, 429, 500,
+// 502, 503 or 504 answer, or an HTTP/2 stream error.
 //
 // main does its I/O through an Io: scripts/toolchain.test.ts drives it
-// with a stand-in, and the ExUnit test stubs curl, gh and pnpm on PATH.
+// with a stand-in, and the ExUnit test stubs curl, git and pnpm on PATH.
 
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -46,8 +45,17 @@ export type Release = { version: string; date: Date };
 
 // The world main reads and changes.
 export type Io = {
-	// URL's body or, with head, its response headers; throws Unreadable.
-	fetch: (url: string, opts?: { head?: boolean }) => Promise<Uint8Array>;
+	// URL's body or, with head, its response headers or, with body, its
+	// answer to that JSON posted; throws Unreadable.
+	fetch: (url: string, opts?: { head?: boolean; body?: string }) => Promise<Uint8Array>;
+	// `git ls-remote --tags` of the GitHub REPO: a line per tag,
+	// "<sha>\trefs/tags/<tag>", and after an annotated tag's line its
+	// commit's, "<sha>\trefs/tags/<tag>^{}"; throws Unreadable.
+	lsRemote: (repo: string) => Promise<string>;
+	// A line per one of the GitHub REPO's TAGS, "<tag> <ISO date>": when it
+	// was tagged or, for a tag that is not annotated, when its commit was
+	// made; throws Unreadable.
+	tagDates: (repo: string, tags: string[]) => Promise<string>;
 	read: (path: string) => string;
 	write: (path: string, body: string) => void;
 	// Re-locks pnpm after its pin moves.
@@ -81,6 +89,8 @@ export function compare(a: string, b: string): number {
 	return x.pre < y.pre ? -1 : 1;
 }
 
+const major = (version: string) => parts(version).nums[0];
+
 // inRange VERSION RANGE: whether VERSION satisfies every comparator in an
 // advisory's range, written as GitHub writes them: ">= 1.0, < 1.2",
 // ">= 1.0 and < 1.2", "≥ 1.0", ">=1.0 <2.0" or "< 1.2".
@@ -108,35 +118,12 @@ export function inRange(version: string, range: string): boolean {
 	});
 }
 
-// An advisory's vulnerable range for one package, with the versions it
-// lists as patched, and whether it is one of an advisory's per-line
-// ranges, as some Erlang/OTP advisories give: a ">= X" alone, below the
-// major of another such range that names its line's patched version. Only
-// read for a range with no patched version.
-export type Vulnerable = { range: string; patched: string[]; perLine: boolean };
-
-const major = (version: string) => parts(version).nums[0];
-
-// affects VULNERABLE VERSION: whether VERSION is vulnerable. A range with
-// an upper bound says so alone, as does one with no upper bound and no
-// patched version unless it is one of an advisory's per-line ranges. Any
-// other open range, as Erlang/OTP writes them (">= 17.0", patched
-// "29.1.2, 28.5.0.8"), covers each release line, by major, up to the
-// newest it names, except from a line's patched version on.
-export function affects({ range, patched, perLine }: Vulnerable, version: string): boolean {
-	if (!inRange(version, range)) return false;
-	if (/<|≤/.test(range)) return true;
-	if (patched.length === 0 && !perLine) return true;
-	const named = [...patched, ...[...range.matchAll(/\d[\w.+-]*/g)].map((m) => m[0])];
-	if (named.every((v) => major(v) < major(version))) return false;
-	return !patched.some((p) => major(p) === major(version) && compare(version, p) >= 0);
-}
-
 export type Target =
 	| { kind: "mature" | "fixes" | "clean" | "unfixed"; version: string }
 	| null;
 
-// target RELEASES VULNERABLE CURRENT: the newest release at least 24h old
+// target RELEASES VULNERABLE CURRENT: with VULNERABLE the version ranges
+// advisories cover, as inRange reads them, the newest release at least 24h old
 // or, when an advisory covers it, the lowest newer release none covers
 // that is not older than CURRENT. When every newer one is covered too,
 // the newest release none covers that is 24h old or the CURRENT pin and
@@ -146,7 +133,7 @@ export type Target =
 // 24h old, or that release. Null when no release is 24h old.
 export function target(
 	releases: Release[],
-	vulnerable: Vulnerable[],
+	vulnerable: string[],
 	current: string,
 	at = Date.now(),
 ): Target {
@@ -154,7 +141,7 @@ export function target(
 	const old = (r: Release) => at - r.date.getTime() >= DAY_MS;
 	const mature = sorted.find(old);
 	if (!mature) return null;
-	const affected = (v: string) => vulnerable.some((x) => affects(x, v));
+	const affected = (v: string) => vulnerable.some((range) => inRange(v, range));
 	if (!affected(mature.version)) return { kind: "mature", version: mature.version };
 	const fix = sorted
 		.filter(
@@ -183,21 +170,21 @@ export function target(
 	};
 }
 
-// -------------------------------------------------------------------- http
-
-let tokenPromise: Promise<string> | undefined;
-function githubToken(): Promise<string> {
-	tokenPromise ??= (async () => {
-		if (process.env.GITHUB_TOKEN) return process.env.GITHUB_TOKEN;
-		const gh = Bun.spawn(["gh", "auth", "token"], {
-			stdout: "pipe",
-			stderr: "ignore",
-		});
-		const out = (await new Response(gh.stdout).text()).trim();
-		return (await gh.exited) === 0 ? out : "";
-	})().catch(() => "");
-	return tokenPromise;
+// judged RELEASES CURRENT: the versions among RELEASES that target asks
+// about: the newest 24h old and each one not older than it or than CURRENT.
+export function judged(releases: Release[], current: string, at = Date.now()): string[] {
+	const mature = [...releases]
+		.sort((a, b) => compare(b.version, a.version))
+		.find((r) => at - r.date.getTime() >= DAY_MS);
+	return releases
+		.filter(
+			(r) =>
+				compare(r.version, current) >= 0 || (mature && compare(r.version, mature.version) >= 0),
+		)
+		.map((r) => r.version);
 }
+
+// -------------------------------------------------------------------- http
 
 // downloadFile: a new file path in one directory for the run's downloads.
 // A failed request can make the process exit while others are in flight,
@@ -226,7 +213,7 @@ const CURL_RETRIES = 3;
 
 async function curl(
 	url: string,
-	opts: { head?: boolean } = {},
+	opts: { head?: boolean; body?: string } = {},
 ): Promise<Uint8Array> {
 	// Abandons a try when connecting takes 30s or a transfer stays under
 	// 1 KiB/s for a minute, not after a fixed time: a release archive can
@@ -245,25 +232,17 @@ async function curl(
 		"60",
 		"--retry",
 		String(CURL_RETRIES),
-		"-K",
-		"-",
 	];
 	if (opts.head) args.push("-I");
-	let config = "";
-	if (url.startsWith("https://api.github.com/")) {
-		const token = await githubToken();
-		config = 'header = "Accept: application/vnd.github+json"\n';
-		if (token) config += `header = "Authorization: Bearer ${token}"\n`;
-	}
+	if (opts.body !== undefined) args.push("--json", opts.body);
 	// curl empties a file, not a pipe, before trying again, so the body
 	// holds no part of a failed try.
 	const out = downloadFile();
 	args.push("-o", out, url);
 	try {
 		for (let retry = 0; ; retry++) {
-			// The token goes in a curl config on stdin, kept out of the process list.
 			const proc = Bun.spawn(args, {
-				stdin: new TextEncoder().encode(config),
+				stdin: "ignore",
 				stdout: "ignore",
 				stderr: "pipe",
 				signal: exiting.signal,
@@ -281,12 +260,62 @@ async function curl(
 	}
 }
 
-async function text(io: Io, url: string): Promise<string> {
-	return new TextDecoder().decode(await io.fetch(url));
+// git ARGS: git's output, for WHAT; throws Unreadable when it fails, with
+// the last error git wrote, which advice can follow, or else its last
+// line. A transfer under 1 KiB/s for a minute fails.
+async function git(args: string[], what: string): Promise<string> {
+	const proc = Bun.spawn(
+		["git", "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=60", ...args],
+		{
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+			signal: exiting.signal,
+			env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+		},
+	);
+	const [out, err, code] = await Promise.all([
+		new Response(proc.stdout).text(),
+		new Response(proc.stderr).text(),
+		proc.exited,
+	]);
+	if (code !== 0) {
+		const lines = err.trim().split("\n");
+		const why = lines.findLast((line) => /^(fatal|error): /.test(line)) ?? lines.at(-1);
+		throw new Unreadable(`${what}: ${why || `git exit ${code}`}`);
+	}
+	return out;
 }
 
-async function json(io: Io, url: string): Promise<unknown> {
-	const body = await text(io, url);
+const remote = (repo: string) => `https://github.com/${repo}`;
+
+// The dates come from a shallow fetch of the tags alone, without their
+// trees, into a repository of its own.
+async function tagDates(repo: string, tags: string[]): Promise<string> {
+	const dir = downloadFile();
+	const what = `${repo} tag dates`;
+	try {
+		await git(["init", "-q", "--bare", dir], what);
+		const refs = tags.map((tag) => `+refs/tags/${tag}:refs/tags/${tag}`);
+		await git(
+			["-C", dir, "fetch", "-q", "--depth=1", "--filter=tree:0", "--no-tags", remote(repo), ...refs],
+			what,
+		);
+		return await git(
+			["-C", dir, "for-each-ref", "--format=%(refname:strip=2) %(creatordate:iso-strict)", "refs/tags"],
+			what,
+		);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+async function text(io: Io, url: string, opts?: { body?: string }): Promise<string> {
+	return new TextDecoder().decode(await io.fetch(url, opts));
+}
+
+async function json(io: Io, url: string, opts?: { body?: string }): Promise<unknown> {
+	const body = await text(io, url, opts);
 	try {
 		return JSON.parse(body);
 	} catch {
@@ -308,85 +337,150 @@ async function sha256(io: Io, urls: string[]): Promise<string> {
 
 // ----------------------------------------------------------- release feeds
 
-// Every repo pinned has stable releases whose tags match, so a GitHub
-// release list that holds none is read again, up to this many reads in all.
-const GITHUB_READS = 5;
+// How many of a repository's newest matching tags are dated: enough to hold
+// the pin and every release since.
+const TAGS_DATED = 40;
 
-// githubReleases REPO TAG: REPO's published, non-pre-release GitHub
-// releases whose tag matches TAG, versioned by TAG's first group.
-async function githubReleases(io: Io, repo: string, tag: RegExp): Promise<Release[]> {
-	for (let read = 1; read <= GITHUB_READS; read++) {
-		const list = await json(
-			io,
-			`https://api.github.com/repos/${repo}/releases?per_page=100`,
-		);
-		if (!Array.isArray(list)) throw new Unreadable(`${repo} releases: not a list`);
-		const releases = list.flatMap((r) => {
-			const m = !r.draft && !r.prerelease && String(r.tag_name).match(tag);
-			return m ? [{ version: m[1], date: date(r.published_at, `${repo} ${r.tag_name}`) }] : [];
-		});
-		if (releases.length > 0) return releases;
+// tags REPO: each tag of the GitHub REPO with its commit. Read once per Io
+// and REPO.
+const tagsRead = new WeakMap<Io, Map<string, Promise<Map<string, string>>>>();
+function tags(io: Io, repo: string): Promise<Map<string, string>> {
+	let repos = tagsRead.get(io);
+	if (!repos) {
+		repos = new Map();
+		tagsRead.set(io, repos);
 	}
-	throw new Unreadable(
-		`${repo}: GitHub listed no stable release whose tag matches ${tag} in ${GITHUB_READS} reads`,
+	let read = repos.get(repo);
+	if (!read) {
+		read = (async () => {
+			const found = new Map<string, string>();
+			for (const line of (await io.lsRemote(repo)).split("\n")) {
+				const m = line.match(/^([0-9a-f]{40})\trefs\/tags\/(.+?)(\^\{\})?$/);
+				// An annotated tag's own line names the tag, not its commit.
+				if (m && (m[3] || !found.has(m[2]))) found.set(m[2], m[1]);
+			}
+			return found;
+		})();
+		repos.set(repo, read);
+	}
+	return read;
+}
+
+// tagReleases REPO TAG: the GitHub REPO's releases, read from its tags that
+// match TAG: the newest TAGS_DATED of them, versioned by TAG's first group
+// and dated by when each was tagged.
+async function tagReleases(io: Io, repo: string, tag: RegExp): Promise<Release[]> {
+	const matching = [...(await tags(io, repo)).keys()]
+		.flatMap((name) => {
+			const m = name.match(tag);
+			return m ? [{ name, version: m[1] }] : [];
+		})
+		.sort((a, b) => compare(b.version, a.version))
+		.slice(0, TAGS_DATED);
+	if (matching.length === 0) throw new Unreadable(`${repo}: no tag matches ${tag}`);
+	const listed = await io.tagDates(
+		repo,
+		matching.map((t) => t.name),
+	);
+	const dates = new Map(
+		listed.split("\n").flatMap((line) => {
+			const space = line.indexOf(" ");
+			return space > 0 ? [[line.slice(0, space), line.slice(space + 1)] as const] : [];
+		}),
+	);
+	return matching.map(({ name, version }) => ({ version, date: date(dates.get(name), `${repo} ${name}`) }));
+}
+
+async function tagSha(io: Io, repo: string, tag: string): Promise<string> {
+	const sha = (await tags(io, repo)).get(tag);
+	if (!sha) throw new Unreadable(`${repo} ${tag}: no commit`);
+	return sha;
+}
+
+// -------------------------------------------------------------- advisories
+
+const OSV = "https://api.osv.dev/v1/query";
+
+type Affected = {
+	package?: { ecosystem?: string; name?: string };
+	ranges?: { type?: string; events?: Record<string, string>[] }[];
+	versions?: string[];
+};
+type Advisory = { withdrawn?: string; affected?: Affected[] };
+
+// osv QUERY: the advisories OSV holds for QUERY, a package or a commit,
+// but for those withdrawn. OSV answers a long list in pages.
+async function osv(io: Io, query: object, what: string): Promise<Advisory[]> {
+	const found: Advisory[] = [];
+	for (let page: string | undefined; ; ) {
+		const answer = (await json(io, OSV, {
+			body: JSON.stringify(page ? { ...query, page_token: page } : query),
+		})) as { vulns?: unknown; next_page_token?: string } | null;
+		const vulns = answer && typeof answer === "object" ? (answer.vulns ?? []) : null;
+		if (!Array.isArray(vulns)) throw new Unreadable(`${what} advisories: not a list`);
+		found.push(...(vulns as Advisory[]));
+		page = answer?.next_page_token;
+		if (!page) return found.filter((v) => !v.withdrawn);
+	}
+}
+
+// An OSV range lists events in order: the version that brought the flaw
+// in, then the one that fixed it or the last it affects. One that brings
+// it in and names no end is open. An advisory with no such range lists
+// each version instead.
+function affectedRanges(affected: Affected): string[] {
+	const found: string[] = [];
+	for (const range of affected.ranges ?? []) {
+		if (range.type !== "SEMVER" && range.type !== "ECOSYSTEM") continue;
+		let from: string | undefined;
+		for (const event of range.events ?? []) {
+			if (event.introduced !== undefined) from = event.introduced;
+			const end =
+				event.fixed !== undefined
+					? `< ${event.fixed}`
+					: event.last_affected !== undefined
+						? `<= ${event.last_affected}`
+						: undefined;
+			if (end === undefined) continue;
+			found.push(from && from !== "0" ? `>= ${from}, ${end}` : end);
+			from = undefined;
+		}
+		if (from !== undefined) found.push(`>= ${from}`);
+	}
+	return found.length > 0 ? found : (affected.versions ?? []).map((v) => `= ${v}`);
+}
+
+// packageAdvisories ECOSYSTEM NAME: the vulnerable ranges of OSV's
+// advisories for the package NAME.
+async function packageAdvisories(io: Io, ecosystem: string, name: string): Promise<string[]> {
+	const advisories = await osv(io, { package: { ecosystem, name } }, name);
+	return advisories.flatMap((a) =>
+		(a.affected ?? []).flatMap((affected) =>
+			affected.package?.ecosystem === ecosystem &&
+			affected.package?.name?.toLowerCase() === name.toLowerCase()
+				? affectedRanges(affected)
+				: [],
+		),
 	);
 }
 
-// repoAdvisories REPO NAME: the vulnerable ranges of REPO's published
-// security advisories for the package NAME.
-async function repoAdvisories(io: Io, repo: string, name: string): Promise<Vulnerable[]> {
-	const list = await json(
-		io,
-		`https://api.github.com/repos/${repo}/security-advisories?state=published&per_page=100`,
+// commitAdvisories REPO TAG VERSIONS: a range for each of VERSIONS that
+// OSV holds an advisory for, asked by the commit of its tag, TAG(version):
+// a tool that is no package has no ranges of versions to ask for.
+async function commitAdvisories(
+	io: Io,
+	repo: string,
+	tag: (version: string) => string,
+	versions: string[],
+): Promise<string[]> {
+	const covered = await Promise.all(
+		versions.map(async (version) => {
+			const commit = await tagSha(io, repo, tag(version));
+			const found = await osv(io, { commit }, `${repo} ${tag(version)}`);
+			return found.length > 0 ? [`= ${version}`] : [];
+		}),
 	);
-	if (!Array.isArray(list)) throw new Unreadable(`${repo} advisories: not a list`);
-	return ranges(list, name);
-}
-
-// globalAdvisories ECOSYSTEM NAME: the vulnerable ranges of GitHub's
-// reviewed advisories for NAME.
-async function globalAdvisories(io: Io, ecosystem: string, name: string): Promise<Vulnerable[]> {
-	const list = await json(
-		io,
-		`https://api.github.com/advisories?ecosystem=${ecosystem}&affects=${encodeURIComponent(name)}&per_page=100`,
-	);
-	if (!Array.isArray(list)) throw new Unreadable(`${name} advisories: not a list`);
-	return ranges(list, name);
-}
-
-// A repository advisory lists patched versions as "29.1.2, 28.5.0.8";
-// a global one gives the first patched version.
-function ranges(advisories: unknown[], name: string): Vulnerable[] {
-	return advisories.flatMap((a) => {
-		const adv = a as { withdrawn_at?: string; vulnerabilities?: unknown[] };
-		if (adv.withdrawn_at) return [];
-		const vulns = (adv.vulnerabilities ?? []).flatMap((v) => {
-			const vuln = v as {
-				package?: { name?: string };
-				vulnerable_version_range?: string;
-				patched_versions?: string;
-				first_patched_version?: string;
-			};
-			const patched = (vuln.patched_versions ?? vuln.first_patched_version ?? "")
-				.split(",")
-				.map((p) => p.trim())
-				.filter((p) => /^\d/.test(p));
-			return vuln.package?.name?.toLowerCase() === name.toLowerCase() &&
-				vuln.vulnerable_version_range
-				? [{ range: vuln.vulnerable_version_range, patched }]
-				: [];
-		});
-		// The lower bound of a ">= X" range alone.
-		const floor = (range: string) => range.match(/^\s*(?:>=|≥)\s*v?(\d[\w.+-]*)\s*$/)?.[1];
-		const patchedLines = vulns.flatMap((v) => {
-			const f = floor(v.range);
-			return f && v.patched.length > 0 ? [major(f)] : [];
-		});
-		return vulns.map((v) => {
-			const f = floor(v.range);
-			return { ...v, perLine: !!f && patchedLines.some((m) => m > major(f)) };
-		});
-	});
+	return covered.flat();
 }
 
 // builds URL PATTERN: the matches of PATTERN against the name opening each
@@ -398,8 +492,8 @@ async function builds(io: Io, url: string, pattern: RegExp): Promise<RegExpMatch
 	});
 }
 
-// Erlang/OTP and Elixir releases are dated by their GitHub releases, not
-// by the build lists, whose dates a rebuild of an old release resets.
+// Erlang/OTP and Elixir releases are dated by their tags, not by the
+// build lists, whose dates a rebuild of an old release resets.
 
 // Elixir releases Hex builds, with the OTP major of each build. Fetched
 // once per Io, as both the OTP and the Elixir pin read them.
@@ -409,7 +503,7 @@ function elixirReleases(io: Io): Promise<(Release & { otp: number })[]> {
 	if (!releases) {
 		releases = (async () => {
 			const [released, built] = await Promise.all([
-				githubReleases(io, "elixir-lang/elixir", /^v(\d+\.\d+\.\d+)$/),
+				tagReleases(io, "elixir-lang/elixir", /^v(\d+\.\d+\.\d+)$/),
 				builds(io, "https://builds.hex.pm/builds/elixir/builds.txt", /^v(\d+\.\d+\.\d+)-otp-(\d+)$/),
 			]);
 			return built.flatMap(([, version, otp]) => {
@@ -428,7 +522,7 @@ function elixirReleases(io: Io): Promise<(Release & { otp: number })[]> {
 async function otpReleases(io: Io): Promise<Release[]> {
 	const stable = /^OTP-(\d+(?:\.\d+)*)$/;
 	const [released, mac, ubuntu, elixir] = await Promise.all([
-		githubReleases(io, "erlang/otp", stable),
+		tagReleases(io, "erlang/otp", stable),
 		builds(
 			io,
 			"https://raw.githubusercontent.com/erlef/otp_builds/refs/heads/main/builds/aarch64-apple-darwin.csv",
@@ -574,7 +668,9 @@ type Pin = {
 	name: string;
 	current: string;
 	releases: () => Promise<Release[]>;
-	advisories: () => Promise<Vulnerable[]>;
+	// The version ranges advisories cover; a pin that asks by commit asks
+	// for VERSIONS alone.
+	advisories: (versions: string[]) => Promise<string[]>;
 	// Rewrites the pin to VERSION.
 	bump: (version: string) => Promise<void>;
 	// Extra checks on the pin as it stands, each a reason it is wrong.
@@ -589,7 +685,7 @@ function filePin(
 	key: string,
 	name: string,
 	releases: () => Promise<Release[]>,
-	advisories: () => Promise<Vulnerable[]>,
+	advisories: (versions: string[]) => Promise<string[]>,
 	asset?: { shaKey: string; urls: (version: string) => string[] },
 ): Pin {
 	return {
@@ -605,7 +701,7 @@ function filePin(
 	};
 }
 
-const none = async () => [] as Vulnerable[];
+const none = async () => [] as string[];
 
 function filePins(io: Io): Pin[] {
 	const otp = getPin(io, TOOL_VERSIONS, "erlang");
@@ -619,7 +715,7 @@ function filePins(io: Io): Pin[] {
 			"erlang",
 			"Erlang/OTP",
 			() => otpReleases(io),
-			() => repoAdvisories(io, "erlang/otp", "OTP"),
+			(versions) => commitAdvisories(io, "erlang/otp", (v) => `OTP-${v}`, versions),
 		),
 		// Hex builds Elixir for each OTP major.
 		filePin(
@@ -628,31 +724,31 @@ function filePins(io: Io): Pin[] {
 			"elixir",
 			"Elixir",
 			async () => (await elixirReleases(io)).filter((e) => e.otp === major(otp)),
-			() => repoAdvisories(io, "elixir-lang/elixir", "elixir"),
+			(versions) => commitAdvisories(io, "elixir-lang/elixir", (v) => `v${v}`, versions),
 		),
 		filePin(
 			io,
 			TOOL_VERSIONS,
 			"bun",
 			"bun",
-			() => githubReleases(io, "oven-sh/bun", /^bun-v(\d+\.\d+\.\d+)$/),
-			() => repoAdvisories(io, "oven-sh/bun", "bun"),
+			() => tagReleases(io, "oven-sh/bun", /^bun-v(\d+\.\d+\.\d+)$/),
+			(versions) => commitAdvisories(io, "oven-sh/bun", (v) => `bun-v${v}`, versions),
 		),
 		filePin(
 			io,
 			TOOLCHAIN_ENV,
 			"HEX_VERSION",
 			"Hex",
-			() => githubReleases(io, "hexpm/hex", /^v(\d+\.\d+\.\d+)$/),
-			() => repoAdvisories(io, "hexpm/hex", "hex"),
+			() => tagReleases(io, "hexpm/hex", /^v(\d+\.\d+\.\d+)$/),
+			(versions) => commitAdvisories(io, "hexpm/hex", (v) => `v${v}`, versions),
 		),
 		filePin(
 			io,
 			TOOLCHAIN_ENV,
 			"REBAR3_VERSION",
 			"rebar3",
-			() => githubReleases(io, "erlang/rebar3", /^(\d+\.\d+\.\d+)$/),
-			() => repoAdvisories(io, "erlang/rebar3", "rebar3"),
+			() => tagReleases(io, "erlang/rebar3", /^(\d+\.\d+\.\d+)$/),
+			(versions) => commitAdvisories(io, "erlang/rebar3", (v) => v, versions),
 			{ shaKey: "REBAR3_SHA256", urls: download("erlang/rebar3", (v) => `${v}/rebar3`) },
 		),
 		filePin(
@@ -660,8 +756,8 @@ function filePins(io: Io): Pin[] {
 			TOOLCHAIN_ENV,
 			"CLJ_KONDO_VERSION",
 			"clj-kondo",
-			() => githubReleases(io, "clj-kondo/clj-kondo", /^v(\d{4}\.\d{2}\.\d{2})$/),
-			() => repoAdvisories(io, "clj-kondo/clj-kondo", "clj-kondo"),
+			() => tagReleases(io, "clj-kondo/clj-kondo", /^v(\d{4}\.\d{2}\.\d{2})$/),
+			(versions) => commitAdvisories(io, "clj-kondo/clj-kondo", (v) => `v${v}`, versions),
 			{
 				shaKey: "CLJ_KONDO_SHA256",
 				urls: download("clj-kondo/clj-kondo", (v) => `v${v}/clj-kondo-${v}-macos-aarch64.zip`),
@@ -672,8 +768,8 @@ function filePins(io: Io): Pin[] {
 			TOOLCHAIN_ENV,
 			"PLANTUML_VERSION",
 			"PlantUML",
-			() => githubReleases(io, "plantuml/plantuml", /^v(\d+\.\d+\.\d+)$/),
-			() => repoAdvisories(io, "plantuml/plantuml", "plantuml"),
+			() => tagReleases(io, "plantuml/plantuml", /^v(\d+\.\d+\.\d+)$/),
+			(versions) => commitAdvisories(io, "plantuml/plantuml", (v) => `v${v}`, versions),
 			{
 				shaKey: "PLANTUML_SHA256",
 				urls: download("plantuml/plantuml", (v) => `v${v}/native-plantuml-macos-arm64-${v}.zip`),
@@ -684,7 +780,7 @@ function filePins(io: Io): Pin[] {
 			shaKey: "GNU_BASH_SHA256",
 			urls: gnuBashFiles,
 		}),
-		// GitHub's advisory database lists nothing for Graphviz.
+		// No advisories are read for Graphviz, whose repository is on GitLab.
 		filePin(io, TOOLCHAIN_ENV, "GRAPHVIZ_VERSION", "Graphviz", () => graphvizReleases(io), none, {
 			shaKey: "GRAPHVIZ_SHA256",
 			urls: graphvizFiles,
@@ -700,7 +796,7 @@ function pnpmPin(io: Io): Pin {
 		name: "pnpm",
 		current,
 		releases: () => npmReleases(io, "pnpm"),
-		advisories: () => globalAdvisories(io, "npm", "pnpm"),
+		advisories: () => packageAdvisories(io, "npm", "pnpm"),
 		bump: async (version) => {
 			io.write(
 				"package.json",
@@ -742,8 +838,10 @@ function actionPins(io: Io): Pin[] {
 	return [...uses].map(([repo, { sha, tag }]) => ({
 		name: repo,
 		current: tag,
-		releases: () => githubReleases(io, repo, /^(v?\d+(?:\.\d+)*)$/),
-		advisories: () => globalAdvisories(io, "actions", repo),
+		// A release has a full version: "v7" is a tag an action moves along
+		// its major's releases.
+		releases: () => tagReleases(io, repo, /^(v?\d+\.\d+\.\d+)$/),
+		advisories: () => packageAdvisories(io, "GitHub Actions", repo),
 		verify: async () => {
 			const real = await tagSha(io, repo, tag);
 			return real === sha ? [] : [`${sha} is not ${tag}'s commit ${real}`];
@@ -764,24 +862,16 @@ function actionPins(io: Io): Pin[] {
 	}));
 }
 
-async function tagSha(io: Io, repo: string, tag: string): Promise<string> {
-	const commit = (await json(io, `https://api.github.com/repos/${repo}/commits/${tag}`)) as {
-		sha?: string;
-	};
-	if (!commit.sha) throw new Unreadable(`${repo} ${tag}: no commit`);
-	return commit.sha;
-}
-
 // -------------------------------------------------------------------- main
 
 type Verdict = { pin: Pin; target: NonNullable<Target>; problems: string[] };
 
 async function judge(io: Io, pin: Pin): Promise<Verdict> {
-	const [releases, advisories, problems] = await Promise.all([
+	const [releases, problems] = await Promise.all([
 		pin.releases(),
-		pin.advisories(),
 		pin.verify?.() ?? Promise.resolve([]),
 	]);
+	const advisories = await pin.advisories(judged(releases, pin.current, io.now));
 	const t = target(releases, advisories, pin.current, io.now);
 	if (!t) throw new Unreadable(`${pin.name}: no release is 24h old`);
 	return { pin, target: t, problems };
@@ -851,6 +941,8 @@ export async function main(mode: string, io: Io): Promise<number> {
 // The world as it is: HTTP through curl, files in the working directory.
 const world = (): Io => ({
 	fetch: curl,
+	lsRemote: (repo) => git(["ls-remote", "--tags", remote(repo)], `${repo} tags`),
+	tagDates,
 	read: (path) => readFileSync(path, "utf8"),
 	write: writeFileSync,
 	// pnpm-lock.yaml locks pnpm itself too, so it is re-resolved, with an

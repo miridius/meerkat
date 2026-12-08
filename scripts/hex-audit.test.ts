@@ -15,3 +15,14 @@ test("fails a passing audit when Hex could not fetch a record", () => {
 	expect(code).toBe(1);
 	expect(why).toContain("the audit is incomplete");
 });
+
+test("fails an audit when Hex could not update the registry's key lists, whether it went on or stopped", () => {
+	for (const [stderr, exit] of [
+		["Failed to update the registry key lists of repository hexpm. Hex continues with the key lists it has.\n", 0],
+		["** (Mix) Failed to update the registry key lists of repository hexpm: key_list_unavailable\n", 1],
+	] as const) {
+		const { code, why } = verdict(stderr, exit);
+		expect(code).toBe(1);
+		expect(why).toContain("the audit is incomplete");
+	}
+});

@@ -506,7 +506,7 @@ defmodule Meerkat.ShepherdTest do
       end)
 
       assert await_file(started) == ""
-      System.cmd("kill", ["-#{unquote(signal)}", "-" <> await_file(caller_pid_file)])
+      System.cmd("kill", ["-s", unquote(signal), "--", "-" <> await_file(caller_pid_file)])
 
       assert {code, output} = await_result(port, dir)
       assert code == 128 + unquote(number)
@@ -581,7 +581,9 @@ defmodule Meerkat.ShepherdTest do
     eventually(fn -> File.exists?(checked) or Port.info(port) == nil end, timeout: @timeout_ms) ||
       flunk("the caller did not check its backend again")
 
-    System.cmd("kill", ["-TERM", "-" <> await_file(caller_pid_file)], stderr_to_stdout: true)
+    System.cmd("kill", ["-s", "TERM", "--", "-" <> await_file(caller_pid_file)],
+      stderr_to_stdout: true
+    )
 
     assert {143, output} = await_result(port, dir)
     assert output == "meerkat: stopped waiting (SIGTERM) before the review completed. " <> @rerun
@@ -647,7 +649,7 @@ defmodule Meerkat.ShepherdTest do
       rerun_pid = await_file(rerun_pid_file)
       [caller] = Path.wildcard(Path.join([runs, "*.*", "caller"]))
       assert eventually(fn -> File.read!(caller) == "#{rerun_pid}\n" end, timeout: @timeout_ms)
-      System.cmd("kill", ["-TERM", "-" <> rerun_pid])
+      System.cmd("kill", ["-s", "TERM", "--", "-" <> rerun_pid])
 
       assert {143, output} = await_result(rerun, dir)
 

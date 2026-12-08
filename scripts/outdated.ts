@@ -32,6 +32,7 @@ import {
 	pnpmInstallable,
 	pnpmOutdated,
 	requireTools,
+	type Ran,
 	showStderr,
 	type Sys,
 	syncLockedDeps,
@@ -44,14 +45,14 @@ export function gitDepNames(lock: string): string[] {
 	return [...lock.matchAll(/^ {2}"([a-z0-9_]+)": \{:git,/gm)].map((m) => m[1]);
 }
 
-// lockPin LOCK NAME: the GitHub repo, as owner:repo (the compare API's
-// head form), and commit mix.lock's text LOCK pins NAME to, or null when it
-// pins NAME to no https://github.com commit.
+// lockPin LOCK NAME: the GitHub repo, as owner/repo, and commit mix.lock's
+// text LOCK pins NAME to, or null when it pins NAME to no
+// https://github.com commit.
 export function lockPin(lock: string, name: string): { repo: string; sha: string } | null {
 	for (const line of lock.split("\n")) {
 		if (!line.startsWith(`  "${name}": {:git, `)) continue;
 		const m = line.match(/^ {2}"[^"]+": \{:git, "https:\/\/github\.com\/([^/"]+)\/([^/"]+)", "([0-9a-f]{7,40})"/);
-		if (m) return { repo: `${m[1]}:${m[2].replace(/\.git$/, "")}`, sha: m[3] };
+		if (m) return { repo: `${m[1]}/${m[2].replace(/\.git$/, "")}`, sha: m[3] };
 	}
 	return null;
 }
@@ -89,10 +90,11 @@ export function hexUpstream(record: HexRecord): string | null {
 
 // pinContains LOCK NAME VERSION RECORD: whether the GitHub commit mix.lock's
 // text LOCK pins NAME to contains VERSION's tag (vVERSION or VERSION) in the GitHub repo
-// hex.pm's RECORD links, per GitHub's compare API. An exemption naming a
-// release the pin lacks would claim fixes the project does not have.
-// Requests carry GITHUB_TOKEN, or else gh's token, when there is one:
-// unauthenticated callers share 60 requests an hour per IP.
+// hex.pm's RECORD links. An exemption naming a release the pin lacks would
+// claim fixes the project does not have. Git answers, from the commits of
+// both repos fetched without their trees into a scratch repo, not GitHub's
+// API, which answers only for some repos where the network limits it. A
+// commit mix.lock abbreviates cannot be fetched, so it fails closed.
 async function pinContains(sys: Sys, lock: string, name: string, version: string, record: HexRecord) {
 	const pin = lockPin(lock, name);
 	if (!pin) {
@@ -106,54 +108,69 @@ async function pinContains(sys: Sys, lock: string, name: string, version: string
 		sys.out(`BLOCKED: ${name} — Hex links no GitHub repo to find release ${version} in; failing closed`);
 		return false;
 	}
-	let token = sys.env.GITHUB_TOKEN;
-	if (!token) token = (await sys.run(["gh", "auth", "token"]).catch(() => ({ stdout: "" }))).stdout.trim();
-	// The token goes in a curl config on stdin, kept out of the process list.
-	const auth = token ? `header = "Authorization: Bearer ${token}"\n` : "\n";
-	for (const tag of [`v${version}`, version]) {
-		const url = `https://api.github.com/repos/${upstream}/compare/${tag}...${pin.repo}:${pin.sha}`;
-		// -L follows GitHub's redirect for a renamed repo.
-		const ran = await sys.run(["curl", "-sSL", "--max-time", "10", "-K", "-", "-w", "\n%{http_code}", url], {
-			stdin: auth,
-		});
+	const made = await sys.run(["mktemp", "-d"]);
+	const dir = made.stdout.trim();
+	if (made.code !== 0 || !dir) {
+		showStderr(sys, made);
+		sys.out(`BLOCKED: ${name} — could not make a scratch repo to compare its pin in; failing closed`);
+		return false;
+	}
+	try {
+		return await scratchContains(sys, dir, name, version, pin, upstream);
+	} finally {
+		sys.remove(dir);
+	}
+}
+
+async function scratchContains(
+	sys: Sys,
+	dir: string,
+	name: string,
+	version: string,
+	pin: { repo: string; sha: string },
+	upstream: string,
+) {
+	const git = (...args: string[]) => sys.run(["git", "-C", dir, ...args], { env: { GIT_TERMINAL_PROMPT: "0" } });
+	const fetch = (repo: string, ref: string) =>
+		git("fetch", "-q", "--filter=tree:0", "--no-tags", `https://github.com/${repo}`, ref);
+	const unreachable = (ran: Ran, what: string) => {
 		showStderr(sys, ran);
-		if (ran.code !== 0) {
-			sys.out(`BLOCKED: ${name} — could not reach GitHub to compare its pin with ${upstream} ${tag}; failing closed`);
-			return false;
-		}
-		const cut = ran.stdout.lastIndexOf("\n");
-		const [body, code] = [ran.stdout.slice(0, cut), ran.stdout.slice(cut + 1)];
-		// 404: no such tag (or commit); try the other tag spelling.
-		if (code === "404") continue;
-		if (code !== "200") {
-			sys.out(`BLOCKED: ${name} — GitHub answered HTTP ${code} comparing its pin with ${upstream} ${tag}; failing closed`);
-			if (code === "403" || code === "429") sys.out("  GitHub may be rate-limiting; set GITHUB_TOKEN or log in with gh");
-			return false;
-		}
-		let status: unknown;
-		try {
-			status = JSON.parse(body)?.status;
-		} catch {}
-		if (status === undefined || status === null || status === false) {
-			sys.out(`BLOCKED: ${name} — could not read GitHub's comparison of its pin with ${upstream} ${tag}; failing closed`);
-			return false;
-		}
-		if (status === "ahead" || status === "identical") {
+		sys.out(`BLOCKED: ${name} — could not reach GitHub to ${what}; failing closed`);
+		return false;
+	};
+	let ran = await git("init", "-q", "--bare");
+	if (ran.code !== 0) {
+		showStderr(sys, ran);
+		sys.out(`BLOCKED: ${name} — could not make a scratch repo to compare its pin in; failing closed`);
+		return false;
+	}
+	ran = await fetch(pin.repo, pin.sha);
+	if (ran.code !== 0) return unreachable(ran, `fetch its pin ${pin.sha} from ${pin.repo}`);
+	for (const tag of [`v${version}`, version]) {
+		ran = await fetch(upstream, `refs/tags/${tag}`);
+		// No such tag: try the other tag spelling.
+		if (ran.code !== 0 && ran.stderr.includes("couldn't find remote ref")) continue;
+		if (ran.code !== 0) return unreachable(ran, `compare its pin with ${upstream} ${tag}`);
+		ran = await git("merge-base", "--is-ancestor", "FETCH_HEAD", pin.sha);
+		if (ran.code === 0) {
 			sys.out(`current: ${name} is pinned to ${pin.sha}, which contains ${upstream} ${tag}`);
 			return true;
+		}
+		if (ran.code !== 1) {
+			showStderr(sys, ran);
+			sys.out(`BLOCKED: ${name} — could not read git's comparison of its pin with ${upstream} ${tag}; failing closed`);
+			return false;
 		}
 		sys.out(`BLOCKED: ${name} is pinned to ${pin.sha}, which does not contain ${upstream} ${tag};`);
 		sys.out(`  move the pin onto a commit that contains ${version}, or depend on the Hex release`);
 		return false;
 	}
-	sys.out(
-		`BLOCKED: ${name} — GitHub finds neither tag v${version} nor ${version} in ${upstream}, or not pin ${pin.sha}; failing closed`,
-	);
+	sys.out(`BLOCKED: ${name} — GitHub has neither tag v${version} nor ${version} in ${upstream}; failing closed`);
 	return false;
 }
 
 export async function outdated(sys: Sys): Promise<number> {
-	requireTools(sys, "pnpm", "mix", "curl");
+	requireTools(sys, "pnpm", "mix", "curl", "git");
 
 	// An entry applies to both ecosystems, and scripts/bump-deps.ts skips
 	// the same releases. Once a newer release is out, or the package is
