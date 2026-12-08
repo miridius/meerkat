@@ -5,7 +5,8 @@
 # of test files at once.
 #
 # gate_lock: returns once this shell holds one of the gate's two slots, an
-# flock(2) taken with macOS lockf(1) on a file in meerkat-gate-lock in the
+# flock(2) taken with macOS lockf(1), or Linux flock(1) where there is no
+# lockf, on a file in meerkat-gate-lock in the
 # git common dir. The slot stays open on fd 9 until the shell exits, and the
 # kernel frees it then, however the shell exits, once no other process has
 # fd 9's file open. So the gate runs its checks in a subshell that closes
@@ -173,7 +174,11 @@ gate_lock_leave() {
 # saying why, when it cannot be locked.
 gate_lock_try() {
   local status=0
-  lockf -s -t 0 "$1" || status=$?
+  if command -v lockf >/dev/null; then
+    lockf -s -t 0 "$1" || status=$?
+  else
+    flock -n -E 75 "$1" || status=$?
+  fi
   ((status != 0 && status != 75)) || return "$status"
   echo "gate-lock: cannot lock $2." >&2
   return 1

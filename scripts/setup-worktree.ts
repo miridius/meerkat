@@ -143,11 +143,13 @@ export function setup(input: string, io: Io, env: Env): string {
 // core while it blocks. lockf takes the lock on the descriptor handed to
 // it as fd 9, so this process holds it once lockf exits, until it exits.
 // Bun opens files close-on-exec, so no command the hook runs keeps it.
+// Linux has flock(1) in lockf's place.
 function lockFile(path: string) {
 	const fd = openSync(path, "w");
 	const stdio = ["ignore", "ignore", "inherit", ...Array(6).fill("ignore"), fd];
 	// Exit 75 means another run holds the lock.
-	while (Bun.spawnSync(["lockf", "-s", "-t", "0", "9"], { stdio } as never).exitCode === 75) Bun.sleepSync(1000);
+	const lock = Bun.which("lockf") ? ["lockf", "-s", "-t", "0", "9"] : ["flock", "-n", "-E", "75", "9"];
+	while (Bun.spawnSync(lock, { stdio } as never).exitCode === 75) Bun.sleepSync(1000);
 }
 
 function runCommand(cmd: string[], cwd: string, env: Env) {
