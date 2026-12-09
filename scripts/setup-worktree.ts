@@ -93,12 +93,18 @@ export function setup(input: string, io: Io, env: Env): string {
 	};
 	const lock = revParse("--path-format=absolute", "--git-path", "meerkat-setup.lock");
 	if (lock === null) return "";
-	io.lock(lock);
 
 	let failures = "";
 	const fail = (what: string, out: string) => {
 		failures += `\`${what}\` failed in ${cwd}:\n${tail(out, 20)}\n`;
 	};
+	// Without the lock the steps still run, as two setups at once mostly
+	// work, and Claude is told the lock failed.
+	try {
+		io.lock(lock);
+	} catch (error) {
+		fail("lock", error instanceof Error ? error.message : String(error));
+	}
 	let runEnv = env;
 	const run = (...cmd: string[]) => {
 		const r = io.run(cmd, cwd, runEnv);

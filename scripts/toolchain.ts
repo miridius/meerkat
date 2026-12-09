@@ -268,13 +268,15 @@ async function curl(
 // line. A transfer under 1 KiB/s for a minute fails. Git runs without the
 // variables it exports to a hook, such as GIT_DIR in a linked worktree,
 // which would send its fetches into the checkout's own repository, and in
-// the C locale, so its errors read the same everywhere.
+// the C locale, so its errors read the same everywhere. The settings a
+// caller passes git through the environment, such as a proxy, stay.
 let hookFree: Record<string, string | undefined> | undefined;
 function gitEnv() {
 	if (!hookFree) {
 		const locals = Bun.spawnSync(["git", "rev-parse", "--local-env-vars"], { stderr: "ignore" });
 		if (locals.exitCode !== 0) throw new Unreadable("git rev-parse --local-env-vars failed");
-		hookFree = { ...withoutGitLocals(process.env, locals.stdout.toString()), GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" };
+		const drop = locals.stdout.toString().split("\n").filter((name) => !name.startsWith("GIT_CONFIG"));
+		hookFree = { ...withoutGitLocals(process.env, drop.join("\n")), GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" };
 	}
 	return hookFree;
 }

@@ -136,8 +136,10 @@ async function scratchContains(
 	// Without the variables Git exports to a hook, such as GIT_DIR in a linked
 	// worktree, which would send these commands to the checkout's own
 	// repository; in the C locale, whose missing-tag message is read below;
-	// and failing a transfer under 1 KiB/s for a minute.
-	const env = { ...(await withoutGitEnv(sys)), GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" };
+	// and failing a transfer under 1 KiB/s for a minute. The settings a
+	// caller passes git for this push, such as a proxy, stay.
+	const dropped = Object.entries(await withoutGitEnv(sys)).filter(([name]) => !name.startsWith("GIT_CONFIG"));
+	const env = { ...Object.fromEntries(dropped), GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" };
 	const git = (...args: string[]) => sys.run([...GIT, "-C", dir, ...args], { env });
 	const fetch = (repo: string, ref: string) =>
 		git("fetch", "-q", "--filter=tree:0", "--no-tags", `https://github.com/${repo}`, ref);

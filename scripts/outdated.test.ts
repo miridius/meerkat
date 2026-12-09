@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { status } from "./deps-common.ts";
 import { entry, Fake, HEX_HEADER, OLD, releases, YOUNG } from "./deps-fake.ts";
-import { GIT, gitDepNames, hexUpstream, lockPin, matureStable, outdated } from "./outdated.ts";
+import { gitDepNames, hexUpstream, lockPin, matureStable, outdated } from "./outdated.ts";
 
 const HEX_LOCK = `%{
   "mdex": {:hex, :mdex, "0.14.1", "abc", [:mix], [], "hexpm", "def"},
@@ -32,7 +32,7 @@ function gitRelease(list: [string, string][], repo: string) {
 }
 
 const SCRATCH = "/git-scratch";
-const IN_SCRATCH = `${GIT.join(" ")} -C ${SCRATCH}`;
+const IN_SCRATCH = `git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=60 -C ${SCRATCH}`;
 const fetchOf = (repo: string, ref: string) =>
 	`${IN_SCRATCH} fetch -q --filter=tree:0 --no-tags https://github.com/${repo} ${ref}`;
 const isAncestor = (sha: string) => `${IN_SCRATCH} merge-base --is-ancestor FETCH_HEAD ${sha}`;
@@ -412,6 +412,21 @@ describe("a Hex package taken from git", () => {
 		// The variables Git exports to a hook are dropped, so GIT_DIR sends none of these elsewhere.
 		expect(git.every((c) => c.env && "GIT_DIR" in c.env && c.env.GIT_DIR === undefined)).toBe(true);
 		expect(fake.removed).toEqual([SCRATCH, SCRATCH]);
+	});
+
+	test("keeps the git settings a caller passed through the environment", async () => {
+		const fake = pinned().on("git rev-parse --local-env-vars", { stdout: "GIT_DIR\nGIT_CONFIG_PARAMETERS\nGIT_CONFIG_COUNT\n" });
+		expect(await run(fake)).toBe(0);
+		const git = fake.calls.filter((c) => c.cmd.startsWith(`${IN_SCRATCH} `));
+		expect(git.length).toBeGreaterThan(0);
+		for (const c of git) expect(Object.keys(c.env ?? {}).sort()).toEqual(["GIT_DIR", "GIT_TERMINAL_PROMPT", "LC_ALL"]);
+	});
+
+	test("fails closed when it cannot learn which variables Git exports to a hook", async () => {
+		const fake = pinned().on("git rev-parse --local-env-vars", { code: 128 });
+		expect(await run(fake)).toBe(1);
+		expect(fake.text).toContain("git rev-parse --local-env-vars failed");
+		expect(fake.ran.some((cmd) => cmd.includes(" init "))).toBe(false);
 	});
 
 	test("makes an exemption for a pin containing the latest Hex release stale", async () => {
