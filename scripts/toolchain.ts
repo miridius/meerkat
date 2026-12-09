@@ -190,26 +190,30 @@ export function judged(releases: Release[], current: string, at = Date.now()): s
 // -------------------------------------------------------------------- http
 
 // downloadFile: a new file path in one directory for the run's downloads.
-// A failed request can make the process exit while others are in flight,
-// and their curls and gits would outlive it, downloading on; exiting stops them and
-// removes the directory.
+// A failed request can end the run while others are in flight, and their
+// curls and gits would outlive it, downloading on; stopDownloads stops
+// them, waits until they have gone, since one still stopping can write
+// into the directory, and removes it.
 const exiting = new AbortController();
+const running = new Set<Promise<unknown>>();
 let downloads = "";
 let downloadCount = 0;
 function downloadFile(): string {
-	if (!downloads) {
-		const dir = mkdtempSync(join(tmpdir(), "toolchain-curl-"));
-		process.on("exit", () => {
-			exiting.abort();
-			// A curl still stopping can add a file meanwhile; that leaves the
-			// directory behind rather than changing the exit status.
-			try {
-				rmSync(dir, { recursive: true, force: true });
-			} catch {}
-		});
-		downloads = dir;
-	}
+	if (!downloads) downloads = mkdtempSync(join(tmpdir(), "toolchain-curl-"));
 	return join(downloads, String(++downloadCount));
+}
+
+function spawn(args: string[], opts: { stdout: "ignore" | "pipe"; env?: Record<string, string | undefined> }) {
+	const proc = Bun.spawn(args, { stdin: "ignore", stderr: "pipe", signal: exiting.signal, ...opts });
+	running.add(proc.exited);
+	proc.exited.finally(() => running.delete(proc.exited));
+	return proc;
+}
+
+async function stopDownloads() {
+	exiting.abort();
+	await Promise.allSettled([...running]);
+	if (downloads) rmSync(downloads, { recursive: true, force: true });
 }
 
 const CURL_RETRIES = 3;
@@ -244,12 +248,7 @@ async function curl(
 	args.push("-o", out, url);
 	try {
 		for (let retry = 0; ; retry++) {
-			const proc = Bun.spawn(args, {
-				stdin: "ignore",
-				stdout: "ignore",
-				stderr: "pipe",
-				signal: exiting.signal,
-			});
+			const proc = spawn(args, { stdout: "ignore" });
 			const [err, code] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
 			if (code === 92 && retry < CURL_RETRIES) continue;
 			// curl writes an error line for each try, and can follow the last,
@@ -283,16 +282,10 @@ function gitEnv() {
 }
 
 async function git(args: string[], what: string): Promise<string> {
-	const proc = Bun.spawn(
-		["git", "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=60", ...args],
-		{
-			stdin: "ignore",
-			stdout: "pipe",
-			stderr: "pipe",
-			signal: exiting.signal,
-			env: gitEnv(),
-		},
-	);
+	const proc = spawn(["git", "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=60", ...args], {
+		stdout: "pipe",
+		env: gitEnv(),
+	});
 	const [out, err, code] = await Promise.all([
 		new Response(proc.stdout).text(),
 		new Response(proc.stderr).text(),
@@ -978,4 +971,8 @@ const world = (): Io => ({
 	error: console.error,
 });
 
-if (import.meta.main) process.exit(await main(process.argv[2] ?? "", world()));
+if (import.meta.main) {
+	const code = await main(process.argv[2] ?? "", world());
+	await stopDownloads();
+	process.exit(code);
+}

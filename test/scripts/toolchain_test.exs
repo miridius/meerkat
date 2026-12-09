@@ -5,9 +5,10 @@ defmodule Meerkat.ToolchainTest do
   # stubs on PATH: curl serves the file a test wrote for a URL, or for that
   # read of it, or for a body posted to it, `{}` for anything else posted
   # to OSV, and fails for the rest, or for a read a test cancels. A test
-  # can also have it hang on a URL, or wait up to 10 s for a file to exist
-  # before answering a URL. git is the real one, told to read each GitHub
-  # repository from one a test made under the test's directory.
+  # can also have it hang on a URL, slow to stop when told to, or wait up
+  # to 10 s for a file to exist before answering a URL. git is the real
+  # one, told to read each GitHub repository from one a test made under
+  # the test's directory.
   use ExUnit.Case, async: true
 
   @script Path.join(File.cwd!(), "scripts/toolchain.ts")
@@ -92,7 +93,11 @@ defmodule Meerkat.ToolchainTest do
         if [[ -e "$posted" ]]; then f=$posted; fi
       fi
     done
-    if [[ -e "$f.hang" ]]; then echo $$ > "$f.pid"; exec sleep 60; fi
+    if [[ -e "$f.hang" ]]; then
+      trap 'sleep 0.2; : > "$f.stopped"; exit 143' TERM
+      echo $$ > "$f.pid"
+      for _ in {1..1200}; do sleep 0.05; done
+    fi
     if [[ -e "$f.after" ]]; then
       for _ in {1..200}; do [[ -e "$(cat "$f.after")" ]] && break; sleep 0.05; done
     fi
@@ -272,6 +277,9 @@ defmodule Meerkat.ToolchainTest do
     File.write!(builds <> ".after", hang <> ".pid")
 
     assert {_, 2} = toolchain(ctx, "check")
+    # The run waited for the stopped request to go, so nothing wrote into
+    # its directory while it was removed.
+    assert File.exists?(hang <> ".stopped")
     assert File.ls!(Path.join(ctx.base, "tmp")) == []
     pid = (hang <> ".pid") |> File.read!() |> String.trim()
 
