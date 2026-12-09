@@ -150,6 +150,8 @@ export function requireTools(sys: Sys, ...tools: string[]) {
 // fetching a git dependency into deps/ leaves this checkout's index alone.
 export async function withoutGitEnv(sys: Sys): Promise<Record<string, undefined>> {
 	const ran = await sys.run(["git", "rev-parse", "--local-env-vars"]);
+	if (ran.code !== 0) showStderr(sys, ran);
+	if (ran.code !== 0) fail(sys, "git rev-parse --local-env-vars failed — cannot run git clear of a hook's repository.");
 	return Object.fromEntries(ran.stdout.split(/\s+/).filter(Boolean).map((name) => [name, undefined]));
 }
 

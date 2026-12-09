@@ -28,10 +28,13 @@ function backendPid(runner: Runner): number {
 	return Number(readFileSync(join(runner.runsDir, dir, "pid"), "utf8").trim());
 }
 
+// Whether PID is still running. A process that exited but whose parent has
+// not collected it yet still takes a signal, so its state is read too: an
+// orphan's new parent can take a second or two to collect it.
 function alive(pid: number): boolean {
 	try {
 		process.kill(pid, 0);
-		return true;
+		return !execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).startsWith("Z");
 	} catch {
 		return false;
 	}

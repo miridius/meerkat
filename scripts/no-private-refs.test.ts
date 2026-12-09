@@ -489,7 +489,9 @@ describe("against a repo", () => {
 		fastImport(work, s);
 
 		run(work, ["update-ref", `refs/replace/${sha("replaced~1")}`, sha("replaced-clean")]);
-		run(work, ["tag", "-a", "v2", "v1", "-m", "tag of a tag"]);
+		// With an identity of its own: git guesses one from the host's name,
+		// which fails where the host has no domain.
+		run(work, ["-c", "user.name=t", "-c", "user.email=t@t.t", "tag", "-a", "v2", "v1", "-m", "tag of a tag"]);
 		run(work, ["checkout", "-q", "main"]);
 
 		// The remote has main, and a branch and pull-request ref work lacks.

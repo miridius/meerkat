@@ -36,6 +36,7 @@ describe("setup", () => {
 	let status: Record<string, number>;
 	let gitAnswers: Record<string, string>;
 	let mise: boolean;
+	let lockFails: boolean;
 
 	const io = (): Io => ({
 		git: fakeGit(gitAnswers).g,
@@ -49,7 +50,10 @@ describe("setup", () => {
 			expect(cwd).toBe(checkout);
 			return mise ? { MISE: "1" } : null;
 		},
-		lock: (path) => calls.push(`lock ${path}`),
+		lock: (path) => {
+			calls.push(`lock ${path}`);
+			if (lockFails) throw new Error("flock could not lock it (exit 1)");
+		},
 	});
 	const hook = (cwd = checkout) => setup(JSON.stringify({ hook_event_name: "SubagentStart", cwd }), io(), {});
 	const write = (path: string, text = "") => {
@@ -71,6 +75,7 @@ describe("setup", () => {
 		calls = [];
 		status = {};
 		mise = false;
+		lockFails = false;
 		gitAnswers = {
 			[`-C ${checkout} rev-parse --path-format=absolute --git-path meerkat-setup.lock`]: "/repo/.git/meerkat-setup.lock\n",
 			[`-C ${checkout} rev-parse --path-format=absolute --git-common-dir`]: `${checkout}/.git\n`,
@@ -83,6 +88,13 @@ describe("setup", () => {
 		installDeps();
 		expect(hook()).toBe("");
 		expect(calls).toEqual([LOCK]);
+	});
+
+	test("a lock it cannot take is reported to Claude, and the steps still run", () => {
+		lockFails = true;
+		const context = `Dependency setup failed. \`lock\` failed in ${checkout}:\nflock could not lock it (exit 1)\n`;
+		expect(JSON.parse(hook()).hookSpecificOutput.additionalContext).toBe(context);
+		expect(calls).toEqual([LOCK, "mix deps.get", "pnpm install --frozen-lockfile --prefer-offline"]);
 	});
 
 	test("a checkout with no deps installs both, holding the lock", () => {

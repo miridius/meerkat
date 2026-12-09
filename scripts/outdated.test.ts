@@ -31,15 +31,14 @@ function gitRelease(list: [string, string][], repo: string) {
 	});
 }
 
-// compare FAKE REPO RANGE BODY CODE: GitHub's compare report BODY for RANGE
-// in REPO, with HTTP code CODE appended as curl's -w writes it.
-function compare(fake: Fake, repo: string, range: string, body: string | null, code = 200) {
-	return fake.on(new RegExp(`^curl -sSL [\\s\\S]* https://api\\.github\\.com/repos/${repo}/compare/${range.replace(/[.]/g, "\\.")}$`), {
-		stdout: `${body ?? ""}\n${code}`,
-	});
-}
-
-const statusOf = (status: string) => JSON.stringify({ status });
+const SCRATCH = "/git-scratch";
+const IN_SCRATCH = `git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=60 -C ${SCRATCH}`;
+const fetchOf = (repo: string, ref: string) =>
+	`${IN_SCRATCH} fetch -q --filter=tree:0 --no-tags https://github.com/${repo} ${ref}`;
+const isAncestor = (sha: string) => `${IN_SCRATCH} merge-base --is-ancestor FETCH_HEAD ${sha}`;
+// git's answer to a fetch of a tag the repo lacks.
+const noTag = (tag: string) => ({ code: 128, stderr: `fatal: couldn't find remote ref refs/tags/${tag}\n` });
+const DOWN = { code: 128, stderr: "fatal: unable to access 'https://github.com/': timed out\n" };
 
 function behind(fake: Fake) {
 	fake.pnpmReport(JSON.stringify({ shiki: { current: "3.23.0", latest: "4.4.3" } }));
@@ -386,10 +385,9 @@ describe("a Hex package taken from git", () => {
 		fake.files["mix.lock"] = GIT_LOCK;
 		fake.hexApi("muex", gitRelease([["0.11.2", OLD]], "upstream/muex.git"));
 		fake.hexApi("plug_x", gitRelease([["1.0.0", OLD]], "upstream/plug_x"));
-		compare(fake, "upstream/muex", "v0.11.2...someone:muex:a628d48", statusOf("ahead"));
-		compare(fake, "upstream/plug_x", "v1.0.0...someone:plug_x:b1c2d3e", statusOf("identical"));
-		// Any other range is a missing tag.
-		fake.on(/^curl -sSL [\s\S]*\/compare\/(?!v)/, { stdout: "\n404" });
+		fake.on("mktemp -d", { stdout: `${SCRATCH}\n` });
+		// Every fetch and comparison succeeds, but a tag without a v is missing.
+		fake.on(/ refs\/tags\/(?!v)/, (call) => noTag(call.cmd.split("refs/tags/")[1]));
 		return fake;
 	}
 
@@ -400,6 +398,37 @@ describe("a Hex package taken from git", () => {
 		expect(fake.text).toContain("current: plug_x is pinned to b1c2d3e, which contains upstream/plug_x v1.0.0");
 	});
 
+	test("asks git, in a scratch repo it removes, without a credential prompt", async () => {
+		const fake = pinned();
+		expect(await run(fake)).toBe(0);
+		const git = fake.calls.filter((c) => c.cmd.startsWith(`${IN_SCRATCH} `));
+		expect(git.slice(0, 4).map((c) => c.cmd)).toEqual([
+			`${IN_SCRATCH} init -q --bare`,
+			fetchOf("someone/muex", "a628d48"),
+			fetchOf("upstream/muex", "refs/tags/v0.11.2"),
+			isAncestor("a628d48"),
+		]);
+		expect(git.every((c) => c.env?.GIT_TERMINAL_PROMPT === "0" && c.env?.LC_ALL === "C")).toBe(true);
+		// The variables Git exports to a hook are dropped, so GIT_DIR sends none of these elsewhere.
+		expect(git.every((c) => c.env && "GIT_DIR" in c.env && c.env.GIT_DIR === undefined)).toBe(true);
+		expect(fake.removed).toEqual([SCRATCH, SCRATCH]);
+	});
+
+	test("keeps the git settings a caller passed through the environment", async () => {
+		const fake = pinned().on("git rev-parse --local-env-vars", { stdout: "GIT_DIR\nGIT_CONFIG_PARAMETERS\nGIT_CONFIG_COUNT\n" });
+		expect(await run(fake)).toBe(0);
+		const git = fake.calls.filter((c) => c.cmd.startsWith(`${IN_SCRATCH} `));
+		expect(git.length).toBeGreaterThan(0);
+		for (const c of git) expect(Object.keys(c.env ?? {}).sort()).toEqual(["GIT_DIR", "GIT_TERMINAL_PROMPT", "LC_ALL"]);
+	});
+
+	test("fails closed when it cannot learn which variables Git exports to a hook", async () => {
+		const fake = pinned().on("git rev-parse --local-env-vars", { code: 128 });
+		expect(await run(fake)).toBe(1);
+		expect(fake.text).toContain("git rev-parse --local-env-vars failed");
+		expect(fake.ran).not.toContain("mix deps.get --check-locked");
+	});
+
 	test("makes an exemption for a pin containing the latest Hex release stale", async () => {
 		const fake = pinned().exempt({ muex: entry("0.11.2") });
 		expect(await run(fake)).toBe(1);
@@ -407,87 +436,78 @@ describe("a Hex package taken from git", () => {
 	});
 
 	test("fails when the pinned commit does not contain the latest Hex release", async () => {
-		for (const verdict of ["diverged", "behind"]) {
-			// An exemption naming the release does not cover a pin without it.
-			const fake = pinned().exempt({ muex: entry("0.11.2") });
-			// The v-tag verdict stands; the gate does not go on to try this one.
-			compare(fake, "upstream/muex", "0.11.2...someone:muex:a628d48", statusOf("ahead"));
-			compare(fake, "upstream/muex", "v0.11.2...someone:muex:a628d48", statusOf(verdict));
+		// An exemption naming the release does not cover a pin without it.
+		const fake = pinned().exempt({ muex: entry("0.11.2") });
+		// The v-tag verdict stands; the gate does not go on to try the other spelling.
+		fake.on(fetchOf("upstream/muex", "refs/tags/0.11.2"), {});
+		fake.on(isAncestor("a628d48"), { code: 1 });
 
-			expect(await run(fake)).toBe(1);
-			expect(fake.text).toContain(
-				"BLOCKED: muex is pinned to a628d48, which does not contain upstream/muex v0.11.2;\n  move the pin onto a commit that contains 0.11.2, or depend on the Hex release",
-			);
-			expect(fake.text).not.toContain("plug_x is pinned to b1c2d3e, which does not");
-			expect(fake.text).not.toContain("exempt: muex");
-			expect(fake.text).not.toContain("stale exemption");
-		}
+		expect(await run(fake)).toBe(1);
+		expect(fake.text).toContain(
+			"BLOCKED: muex is pinned to a628d48, which does not contain upstream/muex v0.11.2;\n  move the pin onto a commit that contains 0.11.2, or depend on the Hex release",
+		);
+		expect(fake.ran).not.toContain(fetchOf("upstream/muex", "refs/tags/0.11.2"));
+		expect(fake.text).not.toContain("plug_x is pinned to b1c2d3e, which does not");
+		expect(fake.text).not.toContain("exempt: muex");
+		expect(fake.text).not.toContain("stale exemption");
+		expect(fake.removed).toEqual([SCRATCH, SCRATCH]);
 	});
 
 	test("finds a release tag without a v prefix", async () => {
 		const fake = pinned();
-		compare(fake, "upstream/plug_x", "v1.0.0...someone:plug_x:b1c2d3e", null, 404);
-		compare(fake, "upstream/plug_x", "1.0.0...someone:plug_x:b1c2d3e", statusOf("ahead"));
+		fake.on(fetchOf("upstream/plug_x", "refs/tags/v1.0.0"), noTag("v1.0.0"));
+		fake.on(fetchOf("upstream/plug_x", "refs/tags/1.0.0"), {});
 		expect(await run(fake)).toBe(0);
 		expect(fake.text).toContain("current: plug_x is pinned to b1c2d3e, which contains upstream/plug_x 1.0.0");
 	});
 
-	test("fails closed when GitHub finds neither release tag", async () => {
+	test("fails closed when the repo has neither release tag", async () => {
 		const fake = pinned().exempt({ muex: entry("0.11.2") });
-		compare(fake, "upstream/muex", "v0.11.2...someone:muex:a628d48", null, 404);
+		fake.on(fetchOf("upstream/muex", "refs/tags/v0.11.2"), noTag("v0.11.2"));
 		expect(await run(fake)).toBe(1);
-		expect(fake.text).toContain(
-			"BLOCKED: muex — GitHub finds neither tag v0.11.2 nor 0.11.2 in upstream/muex, or not pin a628d48",
-		);
+		expect(fake.text).toContain("BLOCKED: muex — GitHub has neither tag v0.11.2 nor 0.11.2 in upstream/muex");
 		expect(fake.text).not.toContain("stale exemption");
 	});
 
-	test("fails closed when GitHub's comparison is unreadable or unreachable", async () => {
-		for (const body of ["", "{}", "not json", statusOf(null as unknown as string)]) {
-			const fake = pinned();
-			compare(fake, "upstream/muex", "v0.11.2...someone:muex:a628d48", body);
-			expect(await run(fake)).toBe(1);
-			expect(fake.text).toContain(
-				"BLOCKED: muex — could not read GitHub's comparison of its pin with upstream/muex v0.11.2",
-			);
-		}
-
-		const fake = pinned().on(/^curl -sSL [\s\S]*muex/, { stderr: "curl: (28) timed out\n", code: 28 });
+	test("fails closed when the pin cannot be fetched", async () => {
+		const fake = pinned().on(fetchOf("someone/muex", "a628d48"), DOWN);
 		expect(await run(fake)).toBe(1);
-		expect(fake.text).toContain("curl: (28) timed out");
+		expect(fake.text).toContain("fatal: unable to access");
+		expect(fake.text).toContain("BLOCKED: muex — could not reach GitHub to fetch its pin a628d48 from someone/muex");
+		expect(fake.ran).not.toContain(isAncestor("a628d48"));
+		expect(fake.removed).toEqual([SCRATCH, SCRATCH]);
+	});
+
+	test("fails closed when a tag fetch fails for any reason but a missing tag", async () => {
+		const fake = pinned();
+		// The other tag spelling would pass, but an error is not a missing tag.
+		fake.on(fetchOf("upstream/muex", "refs/tags/0.11.2"), {});
+		fake.on(fetchOf("upstream/muex", "refs/tags/v0.11.2"), DOWN);
+		expect(await run(fake)).toBe(1);
+		expect(fake.text).toContain("fatal: unable to access");
 		expect(fake.text).toContain("BLOCKED: muex — could not reach GitHub to compare its pin with upstream/muex v0.11.2");
+		expect(fake.ran).not.toContain(fetchOf("upstream/muex", "refs/tags/0.11.2"));
 	});
 
-	test("fails closed on any other HTTP answer, naming a likely rate limit", async () => {
-		for (const code of [403, 429, 500]) {
-			const fake = pinned();
-			// A later tag spelling would pass, but an error answer is not a missing tag.
-			compare(fake, "upstream/muex", "0.11.2...someone:muex:a628d48", statusOf("ahead"));
-			compare(fake, "upstream/muex", "v0.11.2...someone:muex:a628d48", "{}", code);
+	test("fails closed when git cannot compare the pin with the tag", async () => {
+		const fake = pinned().on(isAncestor("a628d48"), { code: 128, stderr: "fatal: Not a valid commit name a628d48\n" });
+		expect(await run(fake)).toBe(1);
+		expect(fake.text).toContain("fatal: Not a valid commit name a628d48");
+		expect(fake.text).toContain("BLOCKED: muex — could not read git's comparison of its pin with upstream/muex v0.11.2");
+		expect(fake.text).not.toContain("which does not contain");
+	});
+
+	test("fails closed when it cannot make the scratch repo", async () => {
+		for (const [match, reply] of [
+			["mktemp -d", { code: 1, stderr: "mktemp: failed\n" }],
+			["mktemp -d", { stdout: "\n" }],
+			[`${IN_SCRATCH} init -q --bare`, { code: 128, stderr: "fatal: cannot mkdir\n" }],
+		] as const) {
+			const fake = pinned().on(match, reply);
 			expect(await run(fake)).toBe(1);
-			expect(fake.text).toContain(
-				`BLOCKED: muex — GitHub answered HTTP ${code} comparing its pin with upstream/muex v0.11.2`,
-			);
-			expect(fake.text.includes("may be rate-limiting")).toBe(code !== 500);
+			expect(fake.text).toContain("BLOCKED: muex — could not make a scratch repo to compare its pin in");
+			expect(fake.ran.some((cmd) => cmd.includes(" fetch "))).toBe(false);
 		}
-	});
-
-	test("sends GITHUB_TOKEN, or else gh's token, to GitHub on stdin", async () => {
-		const configs = (fake: Fake) => fake.calls.filter((c) => c.cmd.includes("api.github.com")).map((c) => c.stdin);
-
-		const gh = pinned().on("gh auth token", { stdout: "gh-t0k\n" });
-		expect(await run(gh)).toBe(0);
-		expect(configs(gh)).toEqual(['header = "Authorization: Bearer gh-t0k"\n', 'header = "Authorization: Bearer gh-t0k"\n']);
-
-		const env = pinned().on("gh auth token", { stdout: "gh-t0k\n" });
-		env.env.GITHUB_TOKEN = "env-t0k";
-		expect(await run(env)).toBe(0);
-		expect(configs(env)[0]).toBe('header = "Authorization: Bearer env-t0k"\n');
-		expect(env.ran).not.toContain("gh auth token");
-
-		const none = pinned().on("gh auth token", { code: 1 });
-		expect(await run(none)).toBe(0);
-		expect(configs(none)[0]).toBe("\n");
 	});
 
 	test("fails closed when Hex links no GitHub repo", async () => {
@@ -533,7 +553,7 @@ describe("mix.lock and hex.pm readers", () => {
 	});
 
 	test("lockPin reads the GitHub repo and commit, without .git", () => {
-		expect(lockPin(GIT_LOCK, "muex")).toEqual({ repo: "someone:muex", sha: "a628d48" });
+		expect(lockPin(GIT_LOCK, "muex")).toEqual({ repo: "someone/muex", sha: "a628d48" });
 		expect(lockPin(GIT_LOCK, "mdex")).toBeNull();
 		expect(lockPin(GIT_LOCK.replace('"a628d48", [', '"xyz", ['), "muex")).toBeNull();
 	});

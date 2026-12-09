@@ -1,10 +1,11 @@
 // Drives scripts/toolchain.ts's main through a stand-in Io: the web is a
-// map of URL to body, the files a map of path to text. The ExUnit test
-// test/scripts/toolchain_test.exs covers the seams this leaves out: curl,
-// pnpm and the files on disk.
+// map of URL to body, each GitHub repository a map of tag to commit and
+// date, OSV a list of what it covers, the files a map of path to text. The
+// ExUnit test test/scripts/toolchain_test.exs covers the seams this leaves
+// out: curl, git, pnpm and the files on disk.
 import { createHash } from "node:crypto";
 import { beforeEach, describe, expect, test } from "bun:test";
-import { affects, compare, type Io, inRange, main, target, Unreadable } from "./toolchain";
+import { compare, type Io, inRange, judged, main, target, Unreadable } from "./toolchain";
 
 const NOW = Date.parse("2026-11-12T12:00:00Z");
 const OLD = "2020-01-01T00:00:00Z";
@@ -36,6 +37,17 @@ const WORKFLOWS = {
 type Body = string | ((read: number) => string);
 
 let web: Map<string, Body>;
+// Each repository's tags. A tag with an `object` is annotated: ls-remote
+// lists the tag object first, then its commit.
+type Tag = { sha: string; at: string; object?: string };
+let repos: Map<string, Map<string, Tag>>;
+// What OSV answers, by commit: each repository's covered ranges of
+// versions, a tag's version being what follows its prefix. By package:
+// each "ecosystem name"'s advisories.
+let covered: Map<string, { ranges: string[]; withdrawn?: string }>;
+let packages: Map<string, unknown[]>;
+// The commits OSV was asked about, in order.
+let asked: string[];
 let heads: Map<string, string>;
 let reads: Map<string, number>;
 let files: Map<string, string>;
@@ -48,8 +60,21 @@ const io: Io = {
 		const body = opts.head ? heads.get(url) : web.get(url);
 		const served = typeof body === "function" ? body(n) : body;
 		if (served !== undefined) return new TextEncoder().encode(served);
-		if (url.startsWith("https://api.github.com/")) return new TextEncoder().encode("[]");
+		if (url === OSV && opts.body !== undefined) return new TextEncoder().encode(JSON.stringify(osv(JSON.parse(opts.body))));
 		throw new Unreadable(`${url}: curl: (22) 404`);
+	},
+	lsRemote: async (repo) => {
+		reads.set(`tags ${repo}`, (reads.get(`tags ${repo}`) ?? 0) + 1);
+		if (unreachable.has(repo)) throw new Unreadable(`${repo} tags: fatal: unable to access`);
+		return [...(repos.get(repo) ?? [])]
+			.map(([tag, { sha, object }]) =>
+				object ? `${object}\trefs/tags/${tag}\n${sha}\trefs/tags/${tag}^{}\n` : `${sha}\trefs/tags/${tag}\n`,
+			)
+			.join("");
+	},
+	tagDates: async (repo, tags) => {
+		dated.set(repo, tags);
+		return tags.map((tag) => `${tag} ${repos.get(repo)?.get(tag)?.at}\n`).join("");
 	},
 	read: (path) => {
 		const text = files.get(path);
@@ -67,6 +92,27 @@ const io: Io = {
 	error: (line) => out.push(line),
 };
 let out: string[];
+// The repositories git cannot reach, and the tags each one's dates were
+// asked for.
+let unreachable: Set<string>;
+let dated: Map<string, string[]>;
+
+const OSV = "https://api.osv.dev/v1/query";
+
+// OSV's answer to QUERY.
+function osv(query: { commit?: string; package?: { ecosystem: string; name: string } }): { vulns?: unknown[] } {
+	if (query.package) return { vulns: packages.get(`${query.package.ecosystem} ${query.package.name}`) };
+	asked.push(query.commit as string);
+	for (const [repo, tags] of repos) {
+		for (const [tag, { sha }] of tags) {
+			if (sha !== query.commit) continue;
+			const rule = covered.get(repo);
+			const hit = rule?.ranges.some((range) => inRange(tag.replace(/^\D*/, ""), range));
+			return hit ? { vulns: [{ id: "CVE-1", withdrawn: rule?.withdrawn }] } : {};
+		}
+	}
+	return {};
+}
 
 async function toolchain(mode: string): Promise<{ code: number; out: string }> {
 	out = [];
@@ -77,20 +123,24 @@ async function toolchain(mode: string): Promise<{ code: number; out: string }> {
 // ------------------------------------------------------------- fixtures
 
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+const sha1 = (text: string) => createHash("sha1").update(text).digest("hex");
 
 const serve = (url: string, body: Body) => web.set(url, body);
 
-type Rel = [tag: string, at: string, pre?: boolean];
-const releasesJson = (releases: Rel[]) =>
-	JSON.stringify(
-		releases.map(([tag, at, pre = false]) => ({ tag_name: tag, published_at: at, draft: false, prerelease: pre })),
-	);
-const github = (repo: string, releases: Rel[]) =>
-	serve(`https://api.github.com/repos/${repo}/releases?per_page=100`, releasesJson(releases));
-const commit = (repo: string, tag: string, sha: string) =>
-	serve(`https://api.github.com/repos/${repo}/commits/${tag}`, JSON.stringify({ sha }));
+// A repository's release tags, each with its date. A tag keeps a commit
+// set for it before.
+type Rel = [tag: string, at: string];
+const commitOf = (repo: string, tag: string) => sha1(`${repo} ${tag}`);
+const github = (repo: string, releases: Rel[]) => {
+	const before = repos.get(repo);
+	repos.set(repo, new Map(releases.map(([tag, at]) => [tag, { sha: before?.get(tag)?.sha ?? commitOf(repo, tag), at }])));
+};
+const commit = (repo: string, tag: string, sha: string) => {
+	const t = repos.get(repo)?.get(tag) as Tag;
+	t.sha = sha;
+};
 
-// OTP RELEASES on GitHub, each built for both runners, or for Ubuntu only
+// OTP RELEASES tagged on GitHub, each built for both runners, or for Ubuntu only
 // those UBUNTU lists. Each build is dated now, as a rebuild would.
 function otp(releases: [string, string][], ubuntu?: string[]) {
 	const versions = releases.map(([v]) => v);
@@ -108,7 +158,7 @@ function otp(releases: [string, string][], ubuntu?: string[]) {
 	);
 }
 
-// Elixir BUILDS, "version-otp-major", each released on GitHub at its date
+// Elixir BUILDS, "version-otp-major", each tagged on GitHub at its date
 // and built now, as a rebuild would.
 function elixir(builds: [string, string][]) {
 	const released = new Map(builds.map(([b, at]) => [`v${b.split("-otp-")[0]}`, at]));
@@ -154,42 +204,34 @@ const graphviz = (releases: [string, string][]) =>
 const npmPnpm = (latest: string, time: Record<string, string>) =>
 	serve("https://registry.npmjs.org/pnpm", JSON.stringify({ "dist-tags": { latest }, time }));
 
-// One advisory, with a row for each of ROWS: a range, or a range with its
-// patched versions.
-type Row = string | [range: string, patched: string];
-const advisoryJson = (name: string, rows: Row[], withdrawn?: string) => ({
-	withdrawn_at: withdrawn ?? null,
-	vulnerabilities: rows.map((row) => {
-		const [range, patched] = typeof row === "string" ? [row, null] : row;
-		return { package: { name }, vulnerable_version_range: range, patched_versions: patched };
-	}),
+// OSV holds an advisory, withdrawn at WITHDRAWN, for the commit of each of
+// REPO's tags whose version is in one of RANGES.
+const covers = (repo: string, ranges: string | string[], withdrawn?: string) =>
+	covered.set(repo, { ranges: [ranges].flat(), withdrawn });
+// OSV holds ADVISORIES for the package NAME, each a list of what it
+// affects.
+const packageAdvisories = (ecosystem: string, name: string, advisories: unknown[]) =>
+	packages.set(`${ecosystem} ${name}`, advisories);
+// What an advisory affects: NAME over one range of EVENTS.
+const affected = (ecosystem: string, name: string, events: Record<string, string>[], type = "SEMVER") => ({
+	package: { ecosystem, name },
+	ranges: [{ type, events }],
 });
-const repoAdvisory = (repo: string, name: string, rows: Row | Row[], withdrawn?: string) =>
-	serve(
-		`https://api.github.com/repos/${repo}/security-advisories?state=published&per_page=100`,
-		JSON.stringify([advisoryJson(name, [rows].flat(), withdrawn)]),
-	);
-const otpAdvisories = (advisories: [string, string][][]) =>
-	serve(
-		"https://api.github.com/repos/erlang/otp/security-advisories?state=published&per_page=100",
-		JSON.stringify(advisories.map((rows) => advisoryJson("OTP", rows))),
-	);
-const globalAdvisory = (ecosystem: string, name: string, range: string) =>
-	serve(
-		`https://api.github.com/advisories?ecosystem=${ecosystem}&affects=${encodeURIComponent(name)}&per_page=100`,
-		JSON.stringify([{ vulnerabilities: [{ package: { name }, vulnerable_version_range: range }] }]),
-	);
 
 const tools = () => files.get(".tool-versions");
 const env = () => files.get(".github/toolchain.env");
 const pinBun = (version: string) =>
 	files.set(".tool-versions", (tools() as string).replace(/bun \S+/, `bun ${version}`));
 
-const BUN_RELEASES = "https://api.github.com/repos/oven-sh/bun/releases?per_page=100";
-
 // Every pin is the newest release, published long ago.
 beforeEach(() => {
 	web = new Map();
+	repos = new Map();
+	covered = new Map();
+	packages = new Map();
+	asked = [];
+	unreachable = new Set();
+	dated = new Map();
 	heads = new Map();
 	reads = new Map();
 	relocks = 0;
@@ -207,7 +249,7 @@ beforeEach(() => {
 	github("clj-kondo/clj-kondo", [["v2026.08.04", OLD]]);
 	github("plantuml/plantuml", [
 		["v1.2026.8", OLD],
-		["snapshot", OLD, true],
+		["snapshot", OLD],
 	]);
 	bash("5.3", [
 		[1, OLD],
@@ -307,7 +349,7 @@ describe("a newer release", () => {
 	test("in testing is never the target", async () => {
 		github("erlang/rebar3", [
 			["3.27.3", OLD],
-			["3.28.0", OLD, true],
+			["3.28.0-rc1", OLD],
 		]);
 		elixir([
 			["1.20.4-otp-29", OLD],
@@ -326,50 +368,51 @@ describe("an advisory on the newest release 24h old", () => {
 		]),
 	);
 
-	test.each(["< 1.4.4", ">= 1.0, < 1.4.4", ">= 1.0.0 and < 1.4.4", "≥ 1.4.0-rc1 and < 1.4.4"])(
-		"makes the lowest newer release it does not cover the target (%s)",
-		async (range) => {
-			repoAdvisory("oven-sh/bun", "bun", range);
-			const { code, out } = await toolchain("check");
-			expect(code).toBe(1);
-			expect(out).toContain(
-				"BLOCKED: bun is pinned to 1.4.3; the target is 1.4.4 (fixes an advisory on the newest release 24h old)",
-			);
-			expect((await toolchain("bump")).code).toBe(0);
-			expect(tools()).toContain("\nbun 1.4.4\n");
-		},
-	);
+	test("makes the lowest newer release it does not cover the target", async () => {
+		covers("oven-sh/bun", "< 1.4.4");
+		const { code, out } = await toolchain("check");
+		expect(code).toBe(1);
+		expect(out).toContain(
+			"BLOCKED: bun is pinned to 1.4.3; the target is 1.4.4 (fixes an advisory on the newest release 24h old)",
+		);
+		expect((await toolchain("bump")).code).toBe(0);
+		expect(tools()).toContain("\nbun 1.4.4\n");
+	});
 
 	test("never moves a newer pin down to the fix", async () => {
 		pinBun("1.4.5");
-		repoAdvisory("oven-sh/bun", "bun", "= 1.4.3");
+		covers("oven-sh/bun", "= 1.4.3");
 		const { code, out } = await toolchain("check");
 		expect(code).toBe(0);
 		expect(out).toContain("current: bun 1.4.5 (fixes an advisory");
 	});
 
-	test("for another package leaves the target alone", async () => {
-		repoAdvisory("oven-sh/bun", "bunx", "< 1.4.4");
-		expect((await toolchain("check")).code).toBe(0);
-	});
-
 	test("that is withdrawn leaves the target alone", async () => {
-		repoAdvisory("oven-sh/bun", "bun", "< 1.4.4", "2026-01-01T00:00:00Z");
+		covers("oven-sh/bun", "< 1.4.4", "2026-01-01T00:00:00Z");
 		expect((await toolchain("check")).code).toBe(0);
 	});
 
-	test.each<Row | Row[]>([
-		">= 1.0",
-		">= 0",
-		[["< 0.9.0", ">= 0.9.0"]],
-		[[">= 0.1", ">= 0.2"]],
-		[[["= 0.5.0", "0.5.1"], ">= 0.6.0"]],
-		[[[">= 0.5.0", "0.5.1"], ">= 1.0.0"]],
-	])("with no release that fixes it leaves the target alone, noting the advisory (%j)", async (rows) => {
-		repoAdvisory("oven-sh/bun", "bun", rows);
+	test("with no release that fixes it leaves the target alone, noting the advisory", async () => {
+		covers("oven-sh/bun", ">= 1.0");
 		const { code, out } = await toolchain("check");
 		expect(code).toBe(0);
 		expect(out).toContain("current: bun 1.4.3 (an advisory covers it; no release fixes it yet)");
+	});
+
+	test("is asked for by commit, of the releases the target is chosen from alone", async () => {
+		pinBun("1.4.4");
+		github("oven-sh/bun", [
+			["bun-v1.4.2", OLD],
+			["bun-v1.4.3", OLD],
+			["bun-v1.4.4", hoursAgo(3)],
+			["bun-v1.4.5", hoursAgo(1)],
+		]);
+		expect((await toolchain("check")).code).toBe(1);
+		const bun = (version: string) => commitOf("oven-sh/bun", `bun-v${version}`);
+		expect(asked).toContain(bun("1.4.3"));
+		expect(asked).toContain(bun("1.4.4"));
+		expect(asked).toContain(bun("1.4.5"));
+		expect(asked).not.toContain(bun("1.4.2"));
 	});
 });
 
@@ -379,7 +422,7 @@ test("an unfixed advisory on the newest release 24h old keeps a pin it does not 
 		["bun-v1.4.4", OLD],
 		["bun-v1.4.5", hoursAgo(1)],
 	]);
-	repoAdvisory("oven-sh/bun", "bun", ">= 1.4.4");
+	covers("oven-sh/bun", ">= 1.4.4");
 	const { code, out } = await toolchain("check");
 	expect(code).toBe(0);
 	expect(out).toContain(
@@ -396,7 +439,7 @@ describe("an unfixed advisory on the newest release 24h old moves the pin there"
 			["bun-v1.4.2", OLD],
 			["bun-v1.4.3", OLD],
 		]);
-		repoAdvisory("oven-sh/bun", "bun", ">= 1.0");
+		covers("oven-sh/bun", ">= 1.0");
 		const { code, out } = await toolchain("check");
 		expect(code).toBe(1);
 		expect(out).toContain(
@@ -411,7 +454,7 @@ describe("an unfixed advisory on the newest release 24h old moves the pin there"
 			["bun-v1.4.2", OLD],
 			["bun-v1.4.3", OLD],
 		]);
-		repoAdvisory("oven-sh/bun", "bun", ">= 1.4.3");
+		covers("oven-sh/bun", ">= 1.4.3");
 		const { code, out } = await toolchain("check");
 		expect(code).toBe(1);
 		expect(out).toContain("BLOCKED: bun is pinned to 1.4.1; the target is 1.4.2 (an advisory covers the newest");
@@ -423,7 +466,7 @@ describe("an unfixed advisory on the newest release 24h old moves the pin there"
 			["bun-v1.4.3", OLD],
 			["bun-v1.4.4", hoursAgo(2)],
 		]);
-		repoAdvisory("oven-sh/bun", "bun", [">= 1.4.0"]);
+		covers("oven-sh/bun", [">= 1.4.0"]);
 		const { code, out } = await toolchain("check");
 		expect(code).toBe(0);
 		expect(out).toContain("current: bun 1.4.4 (an advisory covers it; no release fixes it yet)");
@@ -431,13 +474,13 @@ describe("an unfixed advisory on the newest release 24h old moves the pin there"
 
 	test("when the pin is no longer a release", async () => {
 		github("oven-sh/bun", [["bun-v1.4.4", OLD]]);
-		repoAdvisory("oven-sh/bun", "bun", ">= 1.4.4");
+		covers("oven-sh/bun", ">= 1.4.4");
 		let { code, out } = await toolchain("check");
 		expect(code).toBe(1);
 		expect(out).toContain("BLOCKED: bun is pinned to 1.4.3; the target is 1.4.4");
 
 		pinBun("1.4.5");
-		repoAdvisory("oven-sh/bun", "bun", ">= 1.0");
+		covers("oven-sh/bun", ">= 1.0");
 		({ code, out } = await toolchain("check"));
 		expect(code).toBe(1);
 		expect(out).toContain("BLOCKED: bun is pinned to 1.4.5; the target is 1.4.4");
@@ -450,7 +493,7 @@ describe("an unfixed advisory on the newest release 24h old moves the pin there"
 			["bun-v1.4.2", OLD],
 			["bun-v1.4.3", OLD],
 		]);
-		repoAdvisory("oven-sh/bun", "bun", ">= 1.4.2");
+		covers("oven-sh/bun", ">= 1.4.2");
 		const { code, out } = await toolchain("check");
 		expect(code).toBe(1);
 		expect(out).toContain("BLOCKED: bun is pinned to 1.4.2; the target is 1.4.3");
@@ -462,7 +505,7 @@ describe("an unfixed advisory on the newest release 24h old moves the pin there"
 			["bun-v1.3.9", hoursAgo(2)],
 			["bun-v1.4.3", OLD],
 		]);
-		repoAdvisory("oven-sh/bun", "bun", ">= 1.4.0");
+		covers("oven-sh/bun", ">= 1.4.0");
 		const { code, out } = await toolchain("check");
 		expect(code).toBe(0);
 		expect(out).toContain("current: bun 1.3.9 (an advisory covers the newest release 24h old");
@@ -476,68 +519,33 @@ describe("an unfixed advisory on the newest release 24h old moves the pin there"
 			["bun-v1.4.2", OLD],
 			["bun-v1.4.3", OLD],
 		]);
-		repoAdvisory("oven-sh/bun", "bun", [">= 1.4.0", "< 1.3.9"]);
+		covers("oven-sh/bun", [">= 1.4.0", "< 1.3.9"]);
 		const { code, out } = await toolchain("check");
 		expect(code).toBe(1);
 		expect(out).toContain("BLOCKED: bun is pinned to 1.3.8; the target is 1.3.9 (fixes an advisory");
 	});
 });
 
-// Erlang/OTP writes ranges with no upper bound, naming the fix on each
-// release line in patched_versions.
-describe("an Erlang/OTP advisory", () => {
-	test("makes the young release that patches its line the target", async () => {
-		otp([
-			["29.1.2", OLD],
-			["29.1.3", hoursAgo(2)],
-			["29.2.0", hoursAgo(1)],
-		]);
-		otpAdvisories([
-			[[">= 18.0", "29.1.3, 28.5.0.9, 27.3.4.20"]],
-			[
-				[">= 26.2.1", "26.2.5.12, 27.3.4"],
-				[">= 24.3.4.15", ""],
-			],
-			[[">= 17.0", "23.2.3"]],
-		]);
-		const { code, out } = await toolchain("check");
-		expect(code).toBe(1);
-		expect(out).toContain("BLOCKED: Erlang/OTP is pinned to 29.1.2; the target is 29.1.3 (fixes an advisory");
-		expect((await toolchain("bump")).code).toBe(0);
-		expect(tools()).toContain("erlang 29.1.3\n");
-		expect((await toolchain("check")).code).toBe(0);
-	});
-
-	test("passes a release its line's patch or a newer line covers", async () => {
-		otp([
-			["29.1.2", OLD],
-			["29.1.3", hoursAgo(1)],
-		]);
-		otpAdvisories([
-			[[">= 18.0", "29.1.2, 28.5.0.8"]],
-			[
-				[">= 26.2.1", "26.2.5.12, 27.3.4"],
-				[">= 24.3.4.15", ""],
-			],
-			[[">= 17.0", "23.2.3"]],
-		]);
-		const { code, out } = await toolchain("check");
-		expect(code).toBe(0);
-		expect(out).toContain("current: Erlang/OTP 29.1.2\n");
-	});
-
-	test("with one open range and no patched version covers every newer line", async () => {
-		otpAdvisories([[[">= 17.0", ""]]]);
-		const { code, out } = await toolchain("check");
-		expect(code).toBe(0);
-		expect(out).toContain("current: Erlang/OTP 29.1.2 (an advisory covers it; no release fixes it yet)");
-	});
+test("Erlang/OTP's advisories are asked for by the commits of its OTP- tags", async () => {
+	otp([
+		["29.1.2", OLD],
+		["29.1.3", hoursAgo(2)],
+	]);
+	covers("erlang/otp", "< 29.1.3");
+	const { code, out } = await toolchain("check");
+	expect(code).toBe(1);
+	expect(out).toContain("BLOCKED: Erlang/OTP is pinned to 29.1.2; the target is 29.1.3 (fixes an advisory");
+	expect((await toolchain("bump")).code).toBe(0);
+	expect(tools()).toContain("erlang 29.1.3\n");
+	expect((await toolchain("check")).code).toBe(0);
 });
 
 describe("pnpm", () => {
-	test("takes its advisories from GitHub's npm advisories", async () => {
+	test("takes its advisories from OSV's for the npm package", async () => {
 		npmPnpm("12.11.3", { "12.11.2": OLD, "12.11.3": hoursAgo(2) });
-		globalAdvisory("npm", "pnpm", "< 12.11.3");
+		packageAdvisories("npm", "pnpm", [
+			{ affected: [affected("npm", "pnpm", [{ introduced: "0" }, { fixed: "12.11.3" }])] },
+		]);
 		const { code, out } = await toolchain("bump");
 		expect(code).toBe(0);
 		expect(out).toContain("pnpm 12.11.2 -> 12.11.3 (fixes an advisory");
@@ -706,13 +714,15 @@ describe("a workflow action", () => {
 		expect((await toolchain("check")).code).toBe(0);
 	});
 
-	test("takes its advisories from GitHub's actions advisories", async () => {
+	test("takes its advisories from OSV's for the GitHub Actions package", async () => {
 		github("actions/checkout", [
 			["v7.0.1", OLD],
 			["v7.0.2", hoursAgo(1)],
 		]);
 		commit("actions/checkout", "v7.0.2", CHECKOUT_NEXT);
-		globalAdvisory("actions", "actions/checkout", "< 7.0.2");
+		packageAdvisories("GitHub Actions", "actions/checkout", [
+			{ affected: [affected("GitHub Actions", "actions/checkout", [{ introduced: "0" }, { fixed: "7.0.2" }])] },
+		]);
 		const { code, out } = await toolchain("check");
 		expect(code).toBe(1);
 		expect(out).toContain("the target is v7.0.2 (fixes an advisory");
@@ -752,8 +762,8 @@ describe("fails closed", () => {
 		expect(tools()).toBe(TOOL_VERSIONS);
 	});
 
-	test.each(['{"message": "Not Found"}', "not json"])("on an advisory feed it cannot read (%s)", async (body) => {
-		serve("https://api.github.com/repos/oven-sh/bun/security-advisories?state=published&per_page=100", body);
+	test.each(['{"vulns": "none"}', "null", "not json"])("on an advisory feed it cannot read (%s)", async (body) => {
+		serve(OSV, body);
 		const { code, out } = await toolchain("check");
 		expect(code).toBe(2);
 		expect(out).toContain("cannot check the toolchain");
@@ -803,38 +813,129 @@ test("a pin on a release under 24h old is moved back to the target", async () =>
 	expect(tools()).toContain("\nbun 1.4.3\n");
 });
 
-describe("a GitHub release list holding none of its releases", () => {
-	test("is read again", async () => {
-		// The second read lists only a pre-release, which counts as none.
-		const real = web.get(BUN_RELEASES) as string;
-		serve(BUN_RELEASES, (read) =>
-			read === 1 ? "[]" : read === 2 ? releasesJson([["bun-v1.4.4", OLD, true]]) : real,
-		);
-		const { code, out } = await toolchain("check");
-		expect(code).toBe(0);
-		expect(out).toContain("current: bun 1.4.3");
-		expect(reads.get(BUN_RELEASES)).toBe(3);
-	});
-
-	test("fails closed once every read holds none", async () => {
-		github("oven-sh/bun", []);
+describe("a repository's tags", () => {
+	test("that git cannot read fail closed", async () => {
+		unreachable.add("oven-sh/bun");
 		for (const mode of ["check", "bump"]) {
 			const { code, out } = await toolchain(mode);
 			expect(code).toBe(2);
-			expect(out).toContain(
-				"oven-sh/bun: GitHub listed no stable release whose tag matches " +
-					"/^bun-v(\\d+\\.\\d+\\.\\d+)$/ in 5 reads — cannot check the toolchain.",
-			);
+			expect(out).toContain("oven-sh/bun tags: fatal: unable to access — cannot check the toolchain.");
 		}
-		expect(reads.get(BUN_RELEASES)).toBe(10);
 		expect(tools()).toBe(TOOL_VERSIONS);
+	});
+
+	test("with no release among them fail closed", async () => {
+		github("oven-sh/bun", [["canary", OLD]]);
+		const { code, out } = await toolchain("check");
+		expect(code).toBe(2);
+		expect(out).toContain("oven-sh/bun: no tag matches /^bun-v(\\d+\\.\\d+\\.\\d+)$/ — cannot check the toolchain.");
+	});
+
+	test("are dated only for the newest 40 releases", async () => {
+		const releases: Rel[] = Array.from({ length: 45 }, (_, i) => [`bun-v1.4.${i}`, OLD]);
+		github("oven-sh/bun", [...releases, ["canary", OLD]]);
+		pinBun("1.4.44");
+		expect((await toolchain("check")).code).toBe(0);
+		const tags = dated.get("oven-sh/bun") as string[];
+		expect(tags).toHaveLength(40);
+		expect(tags[0]).toBe("bun-v1.4.44");
+		expect(tags).toContain("bun-v1.4.5");
+		expect(tags).not.toContain("bun-v1.4.4");
+	});
+
+	test("that are annotated give their commits, not the tags' own ids", async () => {
+		(repos.get("actions/checkout")?.get("v7.0.1") as Tag).object = "f".repeat(40);
+		expect((await toolchain("check")).code).toBe(0);
 	});
 });
 
-test("Erlang and Elixir build lists are fetched once per run", async () => {
+test("an action's moving major tag is no release", async () => {
+	github("actions/checkout", [
+		["v7.0.1", OLD],
+		["v7", OLD],
+		["v8", OLD],
+	]);
+	const { code, out } = await toolchain("check");
+	expect(code).toBe(0);
+	expect(out).toContain("current: actions/checkout v7.0.1\n");
+});
+
+describe("OSV's advisories for a package", () => {
+	const fixed = (advisory: unknown) => {
+		npmPnpm("12.11.3", { "12.11.2": OLD, "12.11.3": hoursAgo(2) });
+		packageAdvisories("npm", "pnpm", [advisory]);
+	};
+	const fixes = async () => (await toolchain("check")).out.includes("the target is 12.11.3 (fixes an advisory");
+
+	test.each([
+		["from a version to its fix", [{ introduced: "12.0.0" }, { fixed: "12.11.3" }]],
+		["up to the last version affected", [{ introduced: "0" }, { last_affected: "12.11.2" }]],
+		["in the second of two ranges", [{ introduced: "1.0.0" }, { fixed: "2.0.0" }, { introduced: "12.11.0" }, { fixed: "12.11.3" }]],
+		["with an ecosystem's own versions", [{ introduced: "0" }, { fixed: "12.11.3" }], "ECOSYSTEM"],
+	])("cover a range %s", async (_, events, type = "SEMVER") => {
+		fixed({ affected: [affected("npm", "pnpm", events as Record<string, string>[], type)] });
+		expect(await fixes()).toBe(true);
+	});
+
+	test("cover each version one lists without a range", async () => {
+		fixed({ affected: [{ package: { ecosystem: "npm", name: "pnpm" }, versions: ["12.11.1", "12.11.2"] }] });
+		expect(await fixes()).toBe(true);
+	});
+
+	test("cover every release from a version one names no fix for", async () => {
+		fixed({ affected: [affected("npm", "pnpm", [{ introduced: "12.0.0" }])] });
+		const { code, out } = await toolchain("check");
+		expect(code).toBe(0);
+		expect(out).toContain("current: pnpm 12.11.2 (an advisory covers");
+	});
+
+	test.each([
+		["outside its ranges", { affected: [affected("npm", "pnpm", [{ introduced: "0" }, { fixed: "12.11.2" }])] }],
+		["of a fixed range's later, unrelated start", { affected: [affected("npm", "pnpm", [{ introduced: "1.0.0" }, { fixed: "2.0.0" }])] }],
+		["for another package", { affected: [affected("npm", "pnpm-lite", [{ introduced: "0" }, { fixed: "12.11.3" }])] }],
+		["for another ecosystem's package of its name", { affected: [affected("PyPI", "pnpm", [{ introduced: "0" }, { fixed: "12.11.3" }])] }],
+		["by a range of commits", { affected: [affected("npm", "pnpm", [{ introduced: "0" }, { fixed: "12.11.3" }], "GIT")] }],
+		["once withdrawn", { withdrawn: "2026-01-01T00:00:00Z", affected: [affected("npm", "pnpm", [{ introduced: "0" }, { fixed: "12.11.3" }])] }],
+		["that names nothing affected", {}],
+	])("leave alone a release %s", async (_, advisory) => {
+		fixed(advisory);
+		const { code, out } = await toolchain("check");
+		expect(code).toBe(0);
+		expect(out).toContain("current: pnpm 12.11.2\n");
+	});
+
+	test("are read from every page of a long answer", async () => {
+		npmPnpm("12.11.3", { "12.11.2": OLD, "12.11.3": hoursAgo(2) });
+		const bodies: string[] = [];
+		const fetch = io.fetch;
+		try {
+			io.fetch = async (url, opts = {}) => {
+				if (url !== OSV || !opts.body?.includes('"pnpm"')) return fetch(url, opts);
+				bodies.push(opts.body);
+				const page = JSON.parse(opts.body).page_token;
+				return new TextEncoder().encode(
+					JSON.stringify(
+						page === undefined
+							? { vulns: [], next_page_token: "p2" }
+							: { vulns: [{ affected: [affected("npm", "pnpm", [{ introduced: "0" }, { fixed: "12.11.3" }])] }] },
+					),
+				);
+			};
+			expect(await fixes()).toBe(true);
+		} finally {
+			io.fetch = fetch;
+		}
+		expect(bodies.map((b) => JSON.parse(b))).toEqual([
+			{ package: { ecosystem: "npm", name: "pnpm" } },
+			{ package: { ecosystem: "npm", name: "pnpm" }, page_token: "p2" },
+		]);
+	});
+});
+
+test("Erlang and Elixir build lists and tags are fetched once per run", async () => {
 	expect((await toolchain("check")).code).toBe(0);
 	expect(reads.get("https://builds.hex.pm/builds/elixir/builds.txt")).toBe(1);
-	expect(reads.get("https://api.github.com/repos/elixir-lang/elixir/releases?per_page=100")).toBe(1);
+	expect(reads.get("tags elixir-lang/elixir")).toBe(1);
 });
 
 // ------------------------------------------------------- pure functions
@@ -872,19 +973,18 @@ describe("inRange", () => {
 	});
 });
 
-describe("affects", () => {
-	test("an open range per line stops at its line's patch", () => {
-		const v = { range: ">= 18.0", patched: ["29.1.3", "28.5.0.9"], perLine: false };
-		expect(affects(v, "29.1.2")).toBe(true);
-		expect(affects(v, "29.1.3")).toBe(false);
-		expect(affects(v, "28.5.0.8")).toBe(true);
-		expect(affects(v, "30.0")).toBe(false);
+describe("judged", () => {
+	const rel = (version: string, hours: number) => ({ version, date: new Date(NOW - hours * 3_600_000) });
+
+	test("is the newest release 24h old and each one not older than it or than the pin", () => {
+		const releases = [rel("1.0.0", 100), rel("1.1.0", 90), rel("1.2.0", 30), rel("1.3.0", 2)];
+		expect(judged(releases, "1.1.0", NOW)).toEqual(["1.1.0", "1.2.0", "1.3.0"]);
+		expect(judged(releases, "1.3.0", NOW)).toEqual(["1.2.0", "1.3.0"]);
+		expect(judged(releases, "2.0.0", NOW)).toEqual(["1.2.0", "1.3.0"]);
 	});
 
-	test("an open per-line range with no patch covers only up to its advisory's newer lines", () => {
-		expect(affects({ range: ">= 24.3.4.15", patched: [], perLine: true }, "25.0")).toBe(false);
-		expect(affects({ range: ">= 24.3.4.15", patched: [], perLine: true }, "24.3.4.16")).toBe(true);
-		expect(affects({ range: ">= 24.3.4.15", patched: [], perLine: false }, "29.0")).toBe(true);
+	test("with no release 24h old is each one not older than the pin", () => {
+		expect(judged([rel("1.0.0", 2), rel("1.1.0", 1)], "1.1.0", NOW)).toEqual(["1.1.0"]);
 	});
 });
 

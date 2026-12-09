@@ -48,13 +48,3 @@ patchedDependencies:
   # file took 12 s of page script to open. The patch keeps those as raw
   # state and writes a row list only when its rows change.
   "@git-diff-view/svelte": patches/@git-diff-view__svelte.patch
-  # GHSA-gcqx-w48m-w2h4: merge() lets a `__proto__` key set the
-  # prototype of the object it returns when the target has a null
-  # prototype or a null placeholder. No release fixes it. The patch
-  # drops `__proto__` and `constructor` keys outright.
-  deepmerge: patches/deepmerge.patch
-
-auditConfig:
-  ignoreGhsas:
-    # Closed by deepmerge's patch above.
-    - GHSA-gcqx-w48m-w2h4

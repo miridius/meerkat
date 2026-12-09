@@ -93,12 +93,18 @@ export function setup(input: string, io: Io, env: Env): string {
 	};
 	const lock = revParse("--path-format=absolute", "--git-path", "meerkat-setup.lock");
 	if (lock === null) return "";
-	io.lock(lock);
 
 	let failures = "";
 	const fail = (what: string, out: string) => {
 		failures += `\`${what}\` failed in ${cwd}:\n${tail(out, 20)}\n`;
 	};
+	// Without the lock the steps still run, as two setups at once mostly
+	// work, and Claude is told the lock failed.
+	try {
+		io.lock(lock);
+	} catch (error) {
+		fail("lock", error instanceof Error ? error.message : String(error));
+	}
 	let runEnv = env;
 	const run = (...cmd: string[]) => {
 		const r = io.run(cmd, cwd, runEnv);
@@ -143,11 +149,15 @@ export function setup(input: string, io: Io, env: Env): string {
 // core while it blocks. lockf takes the lock on the descriptor handed to
 // it as fd 9, so this process holds it once lockf exits, until it exits.
 // Bun opens files close-on-exec, so no command the hook runs keeps it.
+// Linux has flock(1) in lockf's place.
 function lockFile(path: string) {
 	const fd = openSync(path, "w");
 	const stdio = ["ignore", "ignore", "inherit", ...Array(6).fill("ignore"), fd];
 	// Exit 75 means another run holds the lock.
-	while (Bun.spawnSync(["lockf", "-s", "-t", "0", "9"], { stdio } as never).exitCode === 75) Bun.sleepSync(1000);
+	const lock = Bun.which("lockf") ? ["lockf", "-s", "-t", "0", "9"] : ["flock", "-n", "-E", "75", "9"];
+	let code = Bun.spawnSync(lock, { stdio } as never).exitCode;
+	for (; code === 75; code = Bun.spawnSync(lock, { stdio } as never).exitCode) Bun.sleepSync(1000);
+	if (code !== 0) throw new Error(`${lock[0]} could not lock ${path} (exit ${code})`);
 }
 
 function runCommand(cmd: string[], cwd: string, env: Env) {

@@ -7,6 +7,10 @@ defmodule Meerkat.GateLockTest do
   import Meerkat.TestHelpers,
     only: [eventually: 2, git: 2, gate_lock_port: 2, gate_lock_port: 3, hold_gate_slot: 1]
 
+  # macOS has lockf(1) and Linux flock(1); either locks the file open on fd 8.
+  @lockf System.find_executable("lockf")
+  @lock_fd_8 if @lockf, do: "lockf -s -t 0 8", else: "flock -n -E 75 8"
+
   @waiting "gate-lock: waiting for one of this repo's 2 gate slots, behind any gates that started waiting first."
 
   setup do
@@ -206,7 +210,7 @@ defmodule Meerkat.GateLockTest do
     assert_receive {^gate, {:exit_status, 1}}
     assert tickets(ctx.repo) == []
     queue = Path.join(ctx.repo, ".git/meerkat-gate-lock/queue")
-    assert {_, 0} = System.cmd("lockf", ["-k", "-s", "-t", "0", queue, "true"])
+    assert {_, 0} = try_lock(queue)
   end
 
   # The kernel drops a dead process's flock, and the child, started with the
@@ -283,7 +287,7 @@ defmodule Meerkat.GateLockTest do
       {:line, 4096},
       args: [
         "-c",
-        ~s(exec 8>>"$0"; for _ in {1..50}; do lockf -s -t 0 8 && echo old queued && break; sleep 0.2; done; read -r _),
+        ~s(exec 8>>"$0"; for _ in {1..50}; do #{@lock_fd_8} && echo old queued && break; sleep 0.2; done; read -r _),
         Path.join(repo, ".git/meerkat-gate-lock/queue")
       ]
     ])
@@ -297,7 +301,7 @@ defmodule Meerkat.GateLockTest do
     want = Map.fetch!(%{free: 0, locked: 75}, state)
 
     eventually(
-      fn -> match?({_, ^want}, System.cmd("lockf", ["-k", "-s", "-t", "0", queue, "true"])) end,
+      fn -> match?({_, ^want}, try_lock(queue)) end,
       interval: 200
     )
   end
@@ -327,7 +331,7 @@ defmodule Meerkat.GateLockTest do
         {:line, 4096},
         args: [
           "-c",
-          ~s(p="${0%/*}/.held$$"; exec 8>"$p"; lockf -s -t 0 8; mv "$p" "$0"; echo held; read -r _),
+          ~s(p="${0%/*}/.held$$"; exec 8>"$p"; #{@lock_fd_8}; mv "$p" "$0"; echo held; read -r _),
           path
         ]
       ])
@@ -368,5 +372,13 @@ defmodule Meerkat.GateLockTest do
     time
     |> String.split(":")
     |> Enum.reduce(0.0, fn part, acc -> acc * 60 + elem(Float.parse(part), 0) end)
+  end
+
+  # Runs `true` holding FILE's lock: exit 0, or 75 while another process
+  # holds it. macOS has lockf(1) and Linux flock(1).
+  defp try_lock(file) do
+    if @lockf,
+      do: System.cmd("lockf", ["-k", "-s", "-t", "0", file, "true"]),
+      else: System.cmd("flock", ["-n", "-E", "75", file, "true"])
   end
 end
