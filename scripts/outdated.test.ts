@@ -426,7 +426,7 @@ describe("a Hex package taken from git", () => {
 		const fake = pinned().on("git rev-parse --local-env-vars", { code: 128 });
 		expect(await run(fake)).toBe(1);
 		expect(fake.text).toContain("git rev-parse --local-env-vars failed");
-		expect(fake.ran.some((cmd) => cmd.includes(" init "))).toBe(false);
+		expect(fake.ran).not.toContain("mix deps.get --check-locked");
 	});
 
 	test("makes an exemption for a pin containing the latest Hex release stale", async () => {

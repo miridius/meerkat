@@ -313,6 +313,17 @@ defmodule Meerkat.ToolchainTest do
     refute File.exists?(Path.join(hooked, ".git/shallow"))
   end
 
+  test "keeps the git settings a caller passed through the environment", ctx do
+    settings = [
+      {"GIT_CONFIG_COUNT", "1"},
+      {"GIT_CONFIG_KEY_0", "url./nowhere/.insteadOf"},
+      {"GIT_CONFIG_VALUE_0", "https://github.com/oven-sh/"}
+    ]
+
+    assert {out, 2} = toolchain(ctx, "check", settings)
+    assert out =~ ~r/oven-sh\/bun tags: fatal: .* — cannot check the toolchain/
+  end
+
   test "a repository git cannot read fails closed, showing git's last line", ctx do
     File.rm_rf!(Path.join(ctx.base, "git/oven-sh/bun"))
 

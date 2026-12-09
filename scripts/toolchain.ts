@@ -273,8 +273,9 @@ async function curl(
 let hookFree: Record<string, string | undefined> | undefined;
 function gitEnv() {
 	if (!hookFree) {
-		const locals = Bun.spawnSync(["git", "rev-parse", "--local-env-vars"], { stderr: "ignore" });
-		if (locals.exitCode !== 0) throw new Unreadable("git rev-parse --local-env-vars failed");
+		const locals = Bun.spawnSync(["git", "rev-parse", "--local-env-vars"]);
+		if (locals.exitCode !== 0)
+			throw new Unreadable(`git rev-parse --local-env-vars failed: ${locals.stderr.toString().trim().split("\n").at(-1) || `git exit ${locals.exitCode}`}`);
 		const drop = locals.stdout.toString().split("\n").filter((name) => !name.startsWith("GIT_CONFIG"));
 		hookFree = { ...withoutGitLocals(process.env, drop.join("\n")), GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" };
 	}
