@@ -19,20 +19,23 @@
 //
 // Both fail closed: a release list or advisory feed that cannot be read
 // exits 2. A release on GitHub is one of its repository's tags, read with
-// git and dated by when it was tagged, and its advisories are those OSV
-// (osv.dev) holds, so nothing here asks GitHub's API, which answers only
-// for some repositories where the network limits it. HTTP goes through
-// curl, and a request is tried again after a timeout, a 408, 429, 500,
-// 502, 503 or 504 answer, or an HTTP/2 stream error.
+// git and dated by its annotated tag or, for a tag that is not annotated,
+// by its commit, and its advisories are those OSV (osv.dev) holds, so
+// nothing here asks GitHub's API, which answers only for some repositories
+// where the network limits it. Other HTTP goes through curl, which tries a
+// request again after a timeout, a 408, 429, 500, 502, 503 or 504 answer,
+// or an HTTP/2 stream error; a git read is not tried again.
 //
 // main does its I/O through an Io: scripts/toolchain.test.ts drives it
-// with a stand-in, and the ExUnit test stubs curl, git and pnpm on PATH.
+// with a stand-in, and the ExUnit test stubs curl and pnpm on PATH and
+// points the real git at local repositories.
 
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readExcludes, untilAccepted, WORKSPACE } from "./age-excludes";
+import { withoutGitLocals } from "./checked-trees";
 
 const DAY_MS = 86_400_000;
 const WORKFLOWS = [
@@ -92,7 +95,7 @@ export function compare(a: string, b: string): number {
 const major = (version: string) => parts(version).nums[0];
 
 // inRange VERSION RANGE: whether VERSION satisfies every comparator in an
-// advisory's range, written as GitHub writes them: ">= 1.0, < 1.2",
+// advisory's range, such as affectedRanges writes: ">= 1.0, < 1.2",
 // ">= 1.0 and < 1.2", "≥ 1.0", ">=1.0 <2.0" or "< 1.2".
 export function inRange(version: string, range: string): boolean {
 	const comparators = [
@@ -188,7 +191,7 @@ export function judged(releases: Release[], current: string, at = Date.now()): s
 
 // downloadFile: a new file path in one directory for the run's downloads.
 // A failed request can make the process exit while others are in flight,
-// and their curls would outlive it, downloading on; exiting stops them and
+// and their curls and gits would outlive it, downloading on; exiting stops them and
 // removes the directory.
 const exiting = new AbortController();
 let downloads = "";
@@ -262,7 +265,20 @@ async function curl(
 
 // git ARGS: git's output, for WHAT; throws Unreadable when it fails, with
 // the last error git wrote, which advice can follow, or else its last
-// line. A transfer under 1 KiB/s for a minute fails.
+// line. A transfer under 1 KiB/s for a minute fails. Git runs without the
+// variables it exports to a hook, such as GIT_DIR in a linked worktree,
+// which would send its fetches into the checkout's own repository, and in
+// the C locale, so its errors read the same everywhere.
+let hookFree: Record<string, string | undefined> | undefined;
+function gitEnv() {
+	if (!hookFree) {
+		const locals = Bun.spawnSync(["git", "rev-parse", "--local-env-vars"], { stderr: "ignore" });
+		if (locals.exitCode !== 0) throw new Unreadable("git rev-parse --local-env-vars failed");
+		hookFree = { ...withoutGitLocals(process.env, locals.stdout.toString()), GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" };
+	}
+	return hookFree;
+}
+
 async function git(args: string[], what: string): Promise<string> {
 	const proc = Bun.spawn(
 		["git", "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=60", ...args],
@@ -271,7 +287,7 @@ async function git(args: string[], what: string): Promise<string> {
 			stdout: "pipe",
 			stderr: "pipe",
 			signal: exiting.signal,
-			env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+			env: gitEnv(),
 		},
 	);
 	const [out, err, code] = await Promise.all([
@@ -368,7 +384,8 @@ function tags(io: Io, repo: string): Promise<Map<string, string>> {
 
 // tagReleases REPO TAG: the GitHub REPO's releases, read from its tags that
 // match TAG: the newest TAGS_DATED of them, versioned by TAG's first group
-// and dated by when each was tagged.
+// and dated by its annotated tag or, for a tag that is not annotated, by its
+// commit.
 async function tagReleases(io: Io, repo: string, tag: RegExp): Promise<Release[]> {
 	const matching = [...(await tags(io, repo)).keys()]
 		.flatMap((name) => {
@@ -516,8 +533,8 @@ function elixirReleases(io: Io): Promise<(Release & { otp: number })[]> {
 	return releases;
 }
 
-// OTP releases built for the runners CI uses, macOS arm64 (ci.yml) and
-// Ubuntu 24.04 (audit.yml), on a major Elixir has a release 24h old built
+// OTP releases built for the runners CI uses, macOS arm64 (ci.yml's test)
+// and Ubuntu 24.04 (ci.yml's current, audit.yml), on a major Elixir has a release 24h old built
 // for, so the Elixir pin can follow.
 async function otpReleases(io: Io): Promise<Release[]> {
 	const stable = /^OTP-(\d+(?:\.\d+)*)$/;
@@ -938,7 +955,8 @@ export async function main(mode: string, io: Io): Promise<number> {
 	return mode === "check" && off > 0 ? 1 : 0;
 }
 
-// The world as it is: HTTP through curl, files in the working directory.
+// The world as it is: HTTP through curl, tags through git, files in the
+// working directory.
 const world = (): Io => ({
 	fetch: curl,
 	lsRemote: (repo) => git(["ls-remote", "--tags", remote(repo)], `${repo} tags`),

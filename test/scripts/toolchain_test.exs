@@ -299,6 +299,20 @@ defmodule Meerkat.ToolchainTest do
     assert File.ls!(Path.join(ctx.base, "tmp")) == []
   end
 
+  # Git exports GIT_DIR to a hook run in a linked worktree, where it would
+  # send the tag fetches into the checkout's own repository.
+  test "reads the tags in a repository of its own, whatever repository git names to a hook",
+       ctx do
+    hooked = Path.join(ctx.base, "hooked")
+    File.mkdir_p!(hooked)
+    git(hooked, ~w(init -q))
+
+    assert {out, 0} = toolchain(ctx, "check", [{"GIT_DIR", Path.join(hooked, ".git")}])
+    assert out =~ "current: Hex 2.5.3"
+    assert git(hooked, ~w(for-each-ref)) == ""
+    refute File.exists?(Path.join(hooked, ".git/shallow"))
+  end
+
   test "a repository git cannot read fails closed, showing git's last line", ctx do
     File.rm_rf!(Path.join(ctx.base, "git/oven-sh/bun"))
 
@@ -499,15 +513,16 @@ defmodule Meerkat.ToolchainTest do
 
   defp env(ctx), do: File.read!(Path.join(ctx.base, ".github/toolchain.env"))
 
-  defp toolchain(ctx, mode) do
+  defp toolchain(ctx, mode, env \\ []) do
     System.cmd("bun", [@script, mode],
       cd: ctx.base,
-      env: [
-        {"PATH", ctx.path},
-        {"GIT_CONFIG_GLOBAL", Path.join(ctx.base, "gitconfig")},
-        {"GIT_CONFIG_NOSYSTEM", "1"},
-        {"TMPDIR", Path.join(ctx.base, "tmp")}
-      ],
+      env:
+        [
+          {"PATH", ctx.path},
+          {"GIT_CONFIG_GLOBAL", Path.join(ctx.base, "gitconfig")},
+          {"GIT_CONFIG_NOSYSTEM", "1"},
+          {"TMPDIR", Path.join(ctx.base, "tmp")}
+        ] ++ env,
       stderr_to_stdout: true
     )
   end

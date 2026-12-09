@@ -149,7 +149,9 @@ function lockFile(path: string) {
 	const stdio = ["ignore", "ignore", "inherit", ...Array(6).fill("ignore"), fd];
 	// Exit 75 means another run holds the lock.
 	const lock = Bun.which("lockf") ? ["lockf", "-s", "-t", "0", "9"] : ["flock", "-n", "-E", "75", "9"];
-	while (Bun.spawnSync(lock, { stdio } as never).exitCode === 75) Bun.sleepSync(1000);
+	let code = Bun.spawnSync(lock, { stdio } as never).exitCode;
+	for (; code === 75; code = Bun.spawnSync(lock, { stdio } as never).exitCode) Bun.sleepSync(1000);
+	if (code !== 0) throw new Error(`${lock[0]} could not lock ${path} (exit ${code})`);
 }
 
 function runCommand(cmd: string[], cwd: string, env: Env) {

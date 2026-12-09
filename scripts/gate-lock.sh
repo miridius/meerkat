@@ -170,7 +170,8 @@ gate_lock_leave() {
 }
 
 # Tries once to lock the file open on fd $1, named $2. Returns 0 once it is
-# locked, 75 (lockf's EX_TEMPFAIL) while another process holds it, and 1,
+# locked, 75 (lockf's EX_TEMPFAIL, which flock is told to use) while another
+# process holds it, and 1,
 # saying why, when it cannot be locked.
 gate_lock_try() {
   local status=0

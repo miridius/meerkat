@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { status } from "./deps-common.ts";
 import { entry, Fake, HEX_HEADER, OLD, releases, YOUNG } from "./deps-fake.ts";
-import { gitDepNames, hexUpstream, lockPin, matureStable, outdated } from "./outdated.ts";
+import { GIT, gitDepNames, hexUpstream, lockPin, matureStable, outdated } from "./outdated.ts";
 
 const HEX_LOCK = `%{
   "mdex": {:hex, :mdex, "0.14.1", "abc", [:mix], [], "hexpm", "def"},
@@ -32,9 +32,10 @@ function gitRelease(list: [string, string][], repo: string) {
 }
 
 const SCRATCH = "/git-scratch";
+const IN_SCRATCH = `${GIT.join(" ")} -C ${SCRATCH}`;
 const fetchOf = (repo: string, ref: string) =>
-	`git -C ${SCRATCH} fetch -q --filter=tree:0 --no-tags https://github.com/${repo} ${ref}`;
-const isAncestor = (sha: string) => `git -C ${SCRATCH} merge-base --is-ancestor FETCH_HEAD ${sha}`;
+	`${IN_SCRATCH} fetch -q --filter=tree:0 --no-tags https://github.com/${repo} ${ref}`;
+const isAncestor = (sha: string) => `${IN_SCRATCH} merge-base --is-ancestor FETCH_HEAD ${sha}`;
 // git's answer to a fetch of a tag the repo lacks.
 const noTag = (tag: string) => ({ code: 128, stderr: `fatal: couldn't find remote ref refs/tags/${tag}\n` });
 const DOWN = { code: 128, stderr: "fatal: unable to access 'https://github.com/': timed out\n" };
@@ -400,14 +401,16 @@ describe("a Hex package taken from git", () => {
 	test("asks git, in a scratch repo it removes, without a credential prompt", async () => {
 		const fake = pinned();
 		expect(await run(fake)).toBe(0);
-		const git = fake.calls.filter((c) => c.cmd.startsWith(`git -C ${SCRATCH} `));
+		const git = fake.calls.filter((c) => c.cmd.startsWith(`${IN_SCRATCH} `));
 		expect(git.slice(0, 4).map((c) => c.cmd)).toEqual([
-			`git -C ${SCRATCH} init -q --bare`,
+			`${IN_SCRATCH} init -q --bare`,
 			fetchOf("someone/muex", "a628d48"),
 			fetchOf("upstream/muex", "refs/tags/v0.11.2"),
 			isAncestor("a628d48"),
 		]);
-		expect(git.every((c) => c.env?.GIT_TERMINAL_PROMPT === "0")).toBe(true);
+		expect(git.every((c) => c.env?.GIT_TERMINAL_PROMPT === "0" && c.env?.LC_ALL === "C")).toBe(true);
+		// The variables Git exports to a hook are dropped, so GIT_DIR sends none of these elsewhere.
+		expect(git.every((c) => c.env && "GIT_DIR" in c.env && c.env.GIT_DIR === undefined)).toBe(true);
 		expect(fake.removed).toEqual([SCRATCH, SCRATCH]);
 	});
 
@@ -483,7 +486,7 @@ describe("a Hex package taken from git", () => {
 		for (const [match, reply] of [
 			["mktemp -d", { code: 1, stderr: "mktemp: failed\n" }],
 			["mktemp -d", { stdout: "\n" }],
-			[`git -C ${SCRATCH} init -q --bare`, { code: 128, stderr: "fatal: cannot mkdir\n" }],
+			[`${IN_SCRATCH} init -q --bare`, { code: 128, stderr: "fatal: cannot mkdir\n" }],
 		] as const) {
 			const fake = pinned().on(match, reply);
 			expect(await run(fake)).toBe(1);

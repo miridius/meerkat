@@ -30,8 +30,8 @@ defmodule Meerkat.OutdatedGateTest do
     for file <- ~w(package.json pnpm-workspace.yaml pnpm-lock.yaml assets/package.json),
         do: File.write!(Path.join(base, file), "base\n")
 
-    # upstream/muex tags its second commit; someone/muex, the pin, holds
-    # only the first.
+    # upstream/muex tags its second commit, without a v, so the gate finds the
+    # tag at its second try; someone/muex, the pin, holds only the first.
     upstream = Path.join(base, "git/upstream/muex")
     File.mkdir_p!(upstream)
     git(upstream, ~w(init -q))
@@ -39,12 +39,16 @@ defmodule Meerkat.OutdatedGateTest do
     pin = String.trim(git(upstream, ~w(rev-parse HEAD)))
     git(upstream, ~w(clone -q --bare . ../../someone/muex))
     git(upstream, ~w(commit -q --allow-empty -m release))
-    git(upstream, ~w(tag v0.11.2))
+    git(upstream, ~w(tag 0.11.2))
 
     File.write!(
       Path.join(base, "gitconfig"),
       ~s([url "file://#{base}/git/"]\n\tinsteadOf = https://github.com/\n)
     )
+
+    hooked = Path.join(base, "hooked")
+    File.mkdir_p!(hooked)
+    git(hooked, ~w(init -q))
 
     File.write!(Path.join(base, "mix.lock"), """
     %{
@@ -100,6 +104,8 @@ defmodule Meerkat.OutdatedGateTest do
                  {"PATH", stubs <> ":" <> System.fetch_env!("PATH")},
                  {"GIT_CONFIG_GLOBAL", Path.join(base, "gitconfig")},
                  {"GIT_CONFIG_NOSYSTEM", "1"},
+                 # As git exports it to a hook run in a linked worktree.
+                 {"GIT_DIR", Path.join(hooked, ".git")},
                  {"GIT_INDEX_FILE", "/nonexistent/index"}
                ],
                stderr_to_stdout: true
@@ -112,7 +118,11 @@ defmodule Meerkat.OutdatedGateTest do
     assert out =~ "too young: plug@2.1.1 is under the 24h Hex cooldown"
 
     assert out =~
-             "BLOCKED: muex is pinned to #{pin}, which does not contain upstream/muex v0.11.2"
+             "BLOCKED: muex is pinned to #{pin}, which does not contain upstream/muex 0.11.2"
+
+    # The pin and the tag were fetched into a scratch repository, not the hook's.
+    assert git(hooked, ~w(config core.bare)) == "false\n"
+    refute File.exists?(Path.join(hooked, ".git/FETCH_HEAD"))
 
     assert out =~ "=== toolchain ===\ntoolchain checked\n"
     assert out =~ "scripts/outdated.ts: dependencies are behind latest"

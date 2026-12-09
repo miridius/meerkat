@@ -1,4 +1,4 @@
-// Dependency gate: pre-push fails while any JS or Hex dependency is
+// Dependency gate: pre-push, and CI's current job, fail while any JS or Hex dependency is
 // behind its latest release, except exempted releases and releases too
 // young to install under the 24h supply-chain floor, so not yet
 // actionable: JS releases that are, or require a package version that
@@ -36,6 +36,7 @@ import {
 	showStderr,
 	type Sys,
 	syncLockedDeps,
+	withoutGitEnv,
 } from "./deps-common.ts";
 
 const PREFIX = "scripts/outdated.ts:";
@@ -122,6 +123,8 @@ async function pinContains(sys: Sys, lock: string, name: string, version: string
 	}
 }
 
+export const GIT = ["git", "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=60"];
+
 async function scratchContains(
 	sys: Sys,
 	dir: string,
@@ -130,7 +133,12 @@ async function scratchContains(
 	pin: { repo: string; sha: string },
 	upstream: string,
 ) {
-	const git = (...args: string[]) => sys.run(["git", "-C", dir, ...args], { env: { GIT_TERMINAL_PROMPT: "0" } });
+	// Without the variables Git exports to a hook, such as GIT_DIR in a linked
+	// worktree, which would send these commands to the checkout's own
+	// repository; in the C locale, whose missing-tag message is read below;
+	// and failing a transfer under 1 KiB/s for a minute.
+	const env = { ...(await withoutGitEnv(sys)), GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" };
+	const git = (...args: string[]) => sys.run([...GIT, "-C", dir, ...args], { env });
 	const fetch = (repo: string, ref: string) =>
 		git("fetch", "-q", "--filter=tree:0", "--no-tags", `https://github.com/${repo}`, ref);
 	const unreachable = (ran: Ran, what: string) => {
